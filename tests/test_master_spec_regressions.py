@@ -1307,10 +1307,11 @@ def test_final_pass_p1_c_and_proxy_hardening(monkeypatch: pytest.MonkeyPatch) ->
                 resp_tr = s.recv(4096)
                 assert b"400" in resp_tr
 
-            # P2-11: Semaphore saturation returns 503 promptly
+            # P2-11: Semaphore saturation returns 503 promptly (wait deterministically for all slots)
             monkeypatch.setattr(proxy_mod, "_BODY_SEM_TIMEOUT", 0.05)
             acquired = 0
-            while proxy._body_sem.acquire(blocking=False):
+            for _ in range(proxy_mod._MAX_CONCURRENT_LARGE_BODIES):
+                assert proxy._body_sem.acquire(timeout=2.0)
                 acquired += 1
             try:
                 with socket.create_connection(("127.0.0.1", proxy.port), timeout=3) as s:
