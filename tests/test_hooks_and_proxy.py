@@ -179,7 +179,7 @@ with urllib.request.urlopen(req):
 import subprocess, sys, urllib.request
 with urllib.request.urlopen("{srv.url}/prod-lake/input.parquet"):
     pass
-subprocess.run([sys.executable, "{grandchild}"], check=True)
+subprocess.run([sys.executable, {str(grandchild)!r}], check=True)
 # Trigger blocked write
 req = urllib.request.Request("{srv.url}/prod-lake/bad.parquet", data=b"nope", method="PUT")
 urllib.request.urlopen(req)
