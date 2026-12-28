@@ -1,0 +1,369 @@
+name: "buckettrace — S3/GCS/R2 Write Guard & Cost Gate"
+description: "Block accidental production bucket writes, expose hidden LIST/HEAD request storms, and gate storage regressions in CI."
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  command:
+    description: "Command to execute under buckettrace (e.g. 'pytest tests/integration/')."
+    required: true
+  config:
+    description: "Optional path to .buckettrace.toml config file."
+    required: false
+    default: ""
+  mode:
+    description: "Optional policy mode override: enforce or audit (uses config file or enforce if omitted)."
+    required: false
+    default: ""
+  read-only:
+    description: "Set to 'true' to block ALL mutating bucket calls ('true' or 'false')."
+    required: false
+    default: "false"
+  deny-write:
+    description: "Comma-separated write-deny glob patterns (e.g. 'gs://prod-*,s3://prod-*')."
+    required: false
+    default: ""
+  allow-write:
+    description: "Comma-separated fail-closed write-allow glob patterns (e.g. 'gs://scratch-*')."
+    required: false
+    default: ""
+  compute-region:
+    description: "Optional compute region for cross-region egress detection."
+    required: false
+    default: ""
+  bucket-regions:
+    description: "Optional comma-separated explicit bucket regions (e.g. 'gs://prod-lake=europe-west1,s3://archive=eu-west-1')."
+    required: false
+    default: ""
+  custom-host:
+    description: "Optional comma-separated custom S3/GCS endpoint hostnames to trace."
+    required: false
+    default: ""
+  allow-native-untraced:
+    description: "Set to 'true' to acknowledge loaded C++/Rust native storage engines (polars, duckdb, pyarrow.fs)."
+    required: false
+    default: "false"
+  proxy-upstream:
+    description: "Optional MinIO/LocalStack/GCS emulator URL for local loopback proxy."
+    required: false
+    default: ""
+  fail-on-audit:
+    description: "Set to 'true' to exit 2 in audit mode if any write would have been blocked."
+    required: false
+    default: "false"
+  runs-per-month:
+    description: "Optional monthly runs multiplier override (uses config file or 30 if omitted)."
+    required: false
+    default: ""
+  workers:
+    description: "Optional parallel worker multiplier override (uses config file or 1 if omitted)."
+    required: false
+    default: ""
+  max-list:
+    description: "Fail if LIST calls exceed this limit."
+    required: false
+    default: ""
+  max-head:
+    description: "Fail if HEAD calls exceed this limit."
+    required: false
+    default: ""
+  max-get:
+    description: "Fail if GET calls exceed this limit."
+    required: false
+    default: ""
+  max-put:
+    description: "Fail if PUT/write calls exceed this limit."
+    required: false
+    default: ""
+  max-delete:
+    description: "Fail if DELETE calls exceed this limit."
+    required: false
+    default: ""
+  max-total:
+    description: "Fail if total calls exceed this limit."
+    required: false
+    default: ""
+  max-amplification:
+    description: "Fail if metadata amplification ratio exceeds this limit."
+    required: false
+    default: ""
+  max-cost-usd:
+    description: "Fail if estimated per-run cost exceeds this USD limit."
+    required: false
+    default: ""
+  max-bytes-read:
+    description: "Fail if bytes read exceeds this limit."
+    required: false
+    default: ""
+  max-bytes-written:
+    description: "Fail if bytes written exceeds this limit."
+    required: false
+    default: ""
+  json-out:
+    description: "Path to write trace JSON output."
+    required: false
+    default: "buckettrace-trace.json"
+  markdown-out:
+    description: "Path to write Markdown summary."
+    required: false
+    default: "buckettrace-summary.md"
+  html-out:
+    description: "Path to write interactive HTML report."
+    required: false
+    default: "buckettrace-report.html"
+  receipt-out:
+    description: "Path to write SHA-256 Zero-Write Integrity Receipt JSON."
+    required: false
+    default: "buckettrace-receipt.json"
+  buckettrace-version:
+    description: "PyPI version specifier for buckettrace (e.g. '==0.1.0', or local path '.' for testing)."
+    required: false
+    default: "==0.1.0"
+
+outputs:
+  status:
+    description: "buckettrace verdict (CLEAN, WARNING, BLOCKED, AUDIT_VIOLATION, BUDGET_EXCEEDED)."
+    value: ${{ steps.run.outputs.status }}
+  blocked-calls:
+    description: "Number of write/delete calls blocked."
+    value: ${{ steps.run.outputs.blocked_calls }}
+  total-calls:
+    description: "Total executed object-storage calls."
+    value: ${{ steps.run.outputs.total_calls }}
+  est-monthly-usd:
+    description: "Projected monthly storage API/egress cost (USD)."
+    value: ${{ steps.run.outputs.est_monthly_usd }}
+  receipt-sha256:
+    description: "SHA-256 digest of the Zero-Write Integrity Receipt."
+    value: ${{ steps.run.outputs.receipt_sha256 }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Check Python >= 3.11
+      id: pycheck
+      shell: bash
+      run: |
+        PY_BIN=""
+        for cand in python3 python; do
+          if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>/dev/null; then
+            PY_BIN="$cand"
+            break
+          fi
+        done
+        if [ -n "$PY_BIN" ]; then
+          echo "need_setup=false" >> "$GITHUB_OUTPUT"
+          echo "py_bin=${PY_BIN}" >> "$GITHUB_OUTPUT"
+        else
+          echo "need_setup=true" >> "$GITHUB_OUTPUT"
+          echo "py_bin=python" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Python 3.11
+      if: steps.pycheck.outputs.need_setup == 'true'
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: "3.11"
+
+    - name: Install buckettrace in isolated runner venv (PEP 668 & cross-platform safe)
+      id: install
+      shell: bash
+      env:
+        BT_VER: ${{ inputs.buckettrace-version }}
+        PY_CAND: ${{ steps.pycheck.outputs.py_bin }}
+      run: |
+        PY_BIN="$PY_CAND"
+        if ! command -v "$PY_BIN" >/dev/null 2>&1 || ! "$PY_BIN" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>/dev/null; then
+          for cand in python python3; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>/dev/null; then
+              PY_BIN="$cand"
+              break
+            fi
+          done
+        fi
+        VER_HASH="$("$PY_BIN" -c 'import hashlib, os; print(hashlib.sha256(os.environ["BT_VER"].encode()).hexdigest()[:12])')"
+        BT_VENV="${RUNNER_TEMP}/buckettrace-venv-${VER_HASH}"
+        if [ ! -d "$BT_VENV" ]; then
+          "$PY_BIN" -m venv "$BT_VENV"
+        fi
+        if [ -x "${BT_VENV}/Scripts/python.exe" ]; then
+          BT_PY="${BT_VENV}/Scripts/python.exe"
+          BT_BIN="${BT_VENV}/Scripts/buckettrace.exe"
+        else
+          BT_PY="${BT_VENV}/bin/python"
+          BT_BIN="${BT_VENV}/bin/buckettrace"
+        fi
+        if [ -d "$BT_VER" ] || [ -f "$BT_VER" ]; then
+          "$BT_PY" -m pip install --quiet "$BT_VER"
+        else
+          "$BT_PY" -m pip install --quiet "buckettrace${BT_VER}"
+        fi
+        echo "bt_py=${BT_PY}" >> "$GITHUB_OUTPUT"
+        echo "bt_bin=${BT_BIN}" >> "$GITHUB_OUTPUT"
+
+    - name: Run command under buckettrace
+      id: run
+      shell: bash
+      env:
+        BT_PY: ${{ steps.install.outputs.bt_py }}
+        BT_BIN: ${{ steps.install.outputs.bt_bin }}
+        BT_CMD: ${{ inputs.command }}
+        BT_CONFIG: ${{ inputs.config }}
+        BT_MODE: ${{ inputs.mode }}
+        BT_READ_ONLY: ${{ inputs.read-only }}
+        BT_DENY_WRITE: ${{ inputs.deny-write }}
+        BT_ALLOW_WRITE: ${{ inputs.allow-write }}
+        BT_COMPUTE_REGION: ${{ inputs.compute-region }}
+        BT_BUCKET_REGIONS: ${{ inputs.bucket-regions }}
+        BT_CUSTOM_HOST: ${{ inputs.custom-host }}
+        BT_ALLOW_NATIVE_UNTRACED: ${{ inputs.allow-native-untraced }}
+        BT_PROXY_UPSTREAM: ${{ inputs.proxy-upstream }}
+        BT_FAIL_ON_AUDIT: ${{ inputs.fail-on-audit }}
+        BT_RUNS_PER_MONTH: ${{ inputs.runs-per-month }}
+        BT_WORKERS: ${{ inputs.workers }}
+        BT_MAX_LIST: ${{ inputs.max-list }}
+        BT_MAX_HEAD: ${{ inputs.max-head }}
+        BT_MAX_GET: ${{ inputs.max-get }}
+        BT_MAX_PUT: ${{ inputs.max-put }}
+        BT_MAX_DELETE: ${{ inputs.max-delete }}
+        BT_MAX_TOTAL: ${{ inputs.max-total }}
+        BT_MAX_AMP: ${{ inputs.max-amplification }}
+        BT_MAX_COST: ${{ inputs.max-cost-usd }}
+        BT_MAX_BYTES_READ: ${{ inputs.max-bytes-read }}
+        BT_MAX_BYTES_WRITTEN: ${{ inputs.max-bytes-written }}
+        BT_JSON_OUT: ${{ inputs.json-out }}
+        BT_MD_OUT: ${{ inputs.markdown-out }}
+        BT_HTML_OUT: ${{ inputs.html-out }}
+        BT_RECEIPT_OUT: ${{ inputs.receipt-out }}
+      run: |
+        set +e
+        "$BT_PY" - <<'PY'
+        import json, math, os, re, shlex, subprocess, sys, time
+        from pathlib import Path
+
+        def _parse_bool(env_name: str) -> bool:
+            raw = os.environ[env_name].strip().lower()
+            if raw not in {"true", "false", ""}:
+                print(f"Error: {env_name} must be 'true' or 'false', got {os.environ[env_name]!r}", file=sys.stderr)
+                raise SystemExit(2)
+            return raw == "true"
+
+        def _clean_output(val: object) -> str:
+            return re.sub(r"[\r\n]+", " ", str(val)).strip()
+
+        read_only = _parse_bool("BT_READ_ONLY")
+        fail_on_audit = _parse_bool("BT_FAIL_ON_AUDIT")
+        allow_native = _parse_bool("BT_ALLOW_NATIVE_UNTRACED")
+
+        args = [os.environ["BT_BIN"], "run"]
+        if os.environ["BT_MODE"].strip():
+            args += ["--mode", os.environ["BT_MODE"].strip()]
+        if os.environ["BT_CONFIG"].strip():
+            args += ["--config", os.environ["BT_CONFIG"].strip()]
+        if read_only:
+            args.append("--read-only")
+        if fail_on_audit:
+            args.append("--fail-on-audit")
+        if allow_native:
+            args.append("--allow-native-untraced")
+        for pat in [x.strip() for x in os.environ["BT_DENY_WRITE"].split(",") if x.strip()]:
+            args += ["--deny-write", pat]
+        for pat in [x.strip() for x in os.environ["BT_ALLOW_WRITE"].split(",") if x.strip()]:
+            args += ["--allow-write", pat]
+        for breg in [x.strip() for x in os.environ["BT_BUCKET_REGIONS"].split(",") if x.strip()]:
+            args += ["--bucket-region", breg]
+        for host in [x.strip() for x in os.environ["BT_CUSTOM_HOST"].split(",") if x.strip()]:
+            args += ["--custom-host", host]
+        if os.environ["BT_PROXY_UPSTREAM"].strip():
+            args += ["--proxy-upstream", os.environ["BT_PROXY_UPSTREAM"].strip()]
+        if os.environ["BT_COMPUTE_REGION"].strip():
+            args += ["--compute-region", os.environ["BT_COMPUTE_REGION"].strip()]
+        if os.environ["BT_RUNS_PER_MONTH"].strip():
+            args += ["--runs-per-month", os.environ["BT_RUNS_PER_MONTH"].strip()]
+        if os.environ["BT_WORKERS"].strip():
+            args += ["--workers", os.environ["BT_WORKERS"].strip()]
+
+        for env_key, flag in [
+            ("BT_MAX_LIST", "--max-list"),
+            ("BT_MAX_HEAD", "--max-head"),
+            ("BT_MAX_GET", "--max-get"),
+            ("BT_MAX_PUT", "--max-put"),
+            ("BT_MAX_DELETE", "--max-delete"),
+            ("BT_MAX_TOTAL", "--max-total"),
+            ("BT_MAX_AMP", "--max-amplification"),
+            ("BT_MAX_COST", "--max-cost-usd"),
+            ("BT_MAX_BYTES_READ", "--max-bytes-read"),
+            ("BT_MAX_BYTES_WRITTEN", "--max-bytes-written"),
+            ("BT_JSON_OUT", "--json-out"),
+            ("BT_MD_OUT", "--markdown-out"),
+            ("BT_HTML_OUT", "--html-out"),
+            ("BT_RECEIPT_OUT", "--receipt-out"),
+        ]:
+            if os.environ[env_key].strip():
+                args += [flag, os.environ[env_key].strip()]
+
+        args.append("--")
+        cmd_tokens = shlex.split(os.environ["BT_CMD"], posix=(os.name != "nt"))
+        if os.name == "nt":
+            cmd_tokens = [
+                t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in {"'", '"'} else t
+                for t in cmd_tokens
+            ]
+        args.extend(cmd_tokens)
+
+        # Record start timestamp & ensure stale pre-existing outputs cannot masquerade as fresh runs
+        json_raw = os.environ["BT_JSON_OUT"].strip()
+        json_path = Path(json_raw) if json_raw else None
+        md_raw = os.environ["BT_MD_OUT"].strip()
+        md_path = Path(md_raw) if md_raw else None
+        run_started = time.time()
+        for out_p in (json_path, md_path):
+            if out_p and out_p.exists():
+                try:
+                    out_p.unlink()
+                except OSError as exc:
+                    print(f"Error: could not clear stale output file {out_p}: {exc}", file=sys.stderr)
+                    raise SystemExit(2)
+                if out_p.exists():
+                    print(f"Error: stale output file still present at {out_p}", file=sys.stderr)
+                    raise SystemExit(2)
+
+        rc = subprocess.run(args, check=False).returncode
+
+        gh_out = os.environ.get("GITHUB_OUTPUT", "")
+        if json_path:
+            is_fresh = json_path.is_file() and json_path.stat().st_mtime >= (run_started - 1.0)
+            if is_fresh and gh_out:
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+                s = data.get("summary") or {}
+                c = data.get("cost") or {}
+                r = data.get("receipt") or {}
+                status_val = _clean_output(data.get("status", "UNKNOWN"))
+                if status_val not in {"CLEAN", "WARNING", "BLOCKED", "AUDIT_VIOLATION", "BUDGET_EXCEEDED"}:
+                    status_val = "UNKNOWN"
+                blocked_val = int(s.get("blocked_calls", 0))
+                total_val = int(s.get("total_calls", 0))
+                monthly_val = float(c.get("projected_monthly_cost_usd", 0.0))
+                if not math.isfinite(monthly_val):
+                    print(f"Error: non-finite projected_monthly_cost_usd: {monthly_val!r}", file=sys.stderr)
+                    raise SystemExit(2)
+                sha_raw = _clean_output(r.get("sha256", ""))
+                sha_val = sha_raw if re.fullmatch(r"[0-9a-f]{64}", sha_raw) else ""
+                with open(gh_out, "a", encoding="utf-8") as fh:
+                    fh.write(f"status={status_val}\n")
+                    fh.write(f"blocked_calls={blocked_val}\n")
+                    fh.write(f"total_calls={total_val}\n")
+                    fh.write(f"est_monthly_usd={monthly_val}\n")
+                    fh.write(f"receipt_sha256={sha_val}\n")
+            elif not is_fresh and rc == 0:
+                print(f"Error: expected fresh trace JSON output missing at {json_path}", file=sys.stderr)
+                raise SystemExit(2)
+
+        summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "")
+        if md_path and md_path.is_file() and md_path.stat().st_mtime >= (run_started - 1.0) and summary_file:
+            with open(summary_file, "a", encoding="utf-8") as fh:
+                fh.write(md_path.read_text(encoding="utf-8") + "\n")
+
+        raise SystemExit(rc)
+        PY

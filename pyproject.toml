@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling>=1.27.0,<1.32.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "buckettrace"
+version = "0.1.0"
+description = "strace for S3, GCS, and Cloudflare R2 — block accidental production writes, expose hidden request-amplification bills, and gate storage regressions in CI with zero runtime dependencies."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [
+    { name = "Systems in Production", email = "hello@systemsinproduction.dev" },
+]
+keywords = [
+    "s3",
+    "gcs",
+    "r2",
+    "finops",
+    "object-storage",
+    "boto3",
+    "parquet",
+    "data-engineering",
+    "cloud-cost",
+    "pytest",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Testing",
+    "Topic :: System :: Monitoring",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "bandit>=1.7",
+    "build>=1.2",
+]
+
+[project.urls]
+Homepage = "https://systemsinproduction.github.io/buckettrace/"
+Repository = "https://github.com/systemsinproduction/buckettrace"
+Issues = "https://github.com/systemsinproduction/buckettrace/issues"
+Documentation = "https://github.com/systemsinproduction/buckettrace#readme"
+
+[project.scripts]
+buckettrace = "buckettrace.cli:main"
+
+[project.entry-points.pytest11]
+buckettrace = "buckettrace.pytest_plugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/buckettrace"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/buckettrace",
+    "tests",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "pyproject.toml",
+    "action.yml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
