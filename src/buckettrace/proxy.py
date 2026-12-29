@@ -10,20 +10,21 @@ import json
 import re
 import socket
 import ssl
+import tempfile
 import threading
 import time
-from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from typing import IO, Any
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from buckettrace.hooks import TraceRecorder, _nested_hook_guard
 from buckettrace.models import BucketWriteBlockedError, StorageEvent, utc_now_iso
 from buckettrace.uri import parse_http_storage_request
 
-_MAX_PROXY_BODY_BYTES = 128 * 1024 * 1024  # 128 MiB request cap
+_MAX_PROXY_BODY_BYTES = 5 * 1024**3  # 5 GiB, the most S3 and GCS XML accept in one request
+_BODY_MEMORY_BYTES = 8 * 1024 * 1024  # Larger bodies wait in a temporary file
+_BODY_SAMPLE_BYTES = 2 * 1024 * 1024 + 1  # Enough to find object names in batch and form uploads
 _MAX_TRAILER_LINES = 64
 _MAX_TRAILER_BYTES = 16 * 1024
-_MAX_CONCURRENT_LARGE_BODIES = 8
-_BODY_SEM_TIMEOUT = 15.0
 _STREAM_CHUNK_BYTES = 64 * 1024
 _HOP_BY_HOP = frozenset(
     {
@@ -214,7 +215,26 @@ def _is_loopback_host_header(raw_host: str) -> bool:
     return True
 
 
-class _IPv6ThreadingHTTPServer(http.server.ThreadingHTTPServer):
+def _host_is_signed(headers: dict[str, str], path: str) -> bool:
+    """True when the request signature (AWS SigV4 or Google V4) covers the Host header."""
+    signed = ""
+    for name, value in headers.items():
+        if name.lower() == "authorization":
+            match = re.search(r"SignedHeaders=([^,\s]+)", value)
+            signed = match.group(1) if match else ""
+    if not signed:
+        query = parse_qs(urlsplit(path).query)
+        for name, values in query.items():
+            if name.lower() in {"x-amz-signedheaders", "x-goog-signedheaders"}:
+                signed = values[0]
+    return "host" in signed.lower().split(";")
+
+
+class _ProxyServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 128  # The default of 5 turns away bursts of parallel connections
+
+
+class _IPv6ThreadingHTTPServer(_ProxyServer):
     address_family = socket.AF_INET6
 
 
@@ -238,7 +258,6 @@ class StorageEndpointProxy:
         self.recorder = recorder
         self.trace_nonce = trace_nonce
         self._bind_host = host
-        self._body_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_LARGE_BODIES)
         self._server = self._make_server(host, port)
         self.port = int(self._server.server_address[1])
         display_host = _bracket_host("127.0.0.1" if host == "localhost" else host)
@@ -260,12 +279,23 @@ class StorageEndpointProxy:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-            def _read_request_body(self) -> tuple[bytes | None, int, str]:
-                """Safely read bounded Content-Length or Transfer-Encoding: chunked request body."""
+            def _copy_body(self, spool: IO[bytes], length: int) -> bool:
+                """Move exactly ``length`` bytes from the client to ``spool``."""
+                left = length
+                while left > 0:
+                    piece = self.rfile.read(min(left, _STREAM_CHUNK_BYTES))
+                    if not piece:
+                        return False
+                    spool.write(piece)
+                    left -= len(piece)
+                return True
+
+            def _read_request_body(self, spool: IO[bytes]) -> tuple[int, int, str]:
+                """Read a Content-Length or chunked body into ``spool``: ``(size, status, error)``."""
                 te_values = self.headers.get_all("Transfer-Encoding") or []
                 cl_values = self.headers.get_all("Content-Length") or []
                 if te_values and cl_values:
-                    return (None, 400, "Ambiguous Transfer-Encoding and Content-Length")
+                    return (0, 400, "Ambiguous Transfer-Encoding and Content-Length")
 
                 if te_values:
                     codings = [
@@ -275,18 +305,17 @@ class StorageEndpointProxy:
                         if c.strip()
                     ]
                     if codings != ["chunked"]:
-                        return (None, 400, "Unsupported or malformed Transfer-Encoding")
-                    chunks: list[bytes] = []
+                        return (0, 400, "Unsupported or malformed Transfer-Encoding")
                     total = 0
                     while True:
                         line = self.rfile.readline(4096)
                         if not line:
-                            return (None, 400, "Truncated chunked request body")
+                            return (0, 400, "Truncated chunked request body")
                         if not line.endswith(b"\n"):
-                            return (None, 400, "Chunk header line exceeds limit")
+                            return (0, 400, "Chunk header line exceeds limit")
                         size_str = line.split(b";", 1)[0].strip()
                         if not _STRICT_CHUNK_HEX_RE.fullmatch(size_str):
-                            return (None, 400, "Invalid chunk size")
+                            return (0, 400, "Invalid chunk size")
                         chunk_size = int(size_str, 16)
                         if chunk_size == 0:
                             # Drain bounded trailing headers up to blank line
@@ -297,42 +326,37 @@ class StorageEndpointProxy:
                                 if not trailer or trailer in {b"\r\n", b"\n"}:
                                     break
                                 if not trailer.endswith(b"\n"):
-                                    return (None, 400, "Trailer header line exceeds limit")
+                                    return (0, 400, "Trailer header line exceeds limit")
                                 trailer_lines += 1
                                 trailer_bytes += len(trailer)
                                 if (
                                     trailer_lines > _MAX_TRAILER_LINES
                                     or trailer_bytes > _MAX_TRAILER_BYTES
                                 ):
-                                    return (None, 400, "Trailer header limit exceeded")
+                                    return (0, 400, "Trailer header limit exceeded")
                             break
                         if total + chunk_size > _MAX_PROXY_BODY_BYTES:
-                            return (None, 413, "Chunked payload exceeds buckettrace proxy cap")
-                        data = self.rfile.read(chunk_size)
-                        if len(data) != chunk_size:
-                            return (None, 400, "Truncated chunk data")
-                        crlf = self.rfile.read(2)
-                        if crlf != b"\r\n":
-                            return (None, 400, "Malformed chunk terminator")
-                        chunks.append(data)
+                            return (0, 413, "Chunked payload exceeds buckettrace proxy cap")
+                        if not self._copy_body(spool, chunk_size):
+                            return (0, 400, "Truncated chunk data")
+                        if self.rfile.read(2) != b"\r\n":
+                            return (0, 400, "Malformed chunk terminator")
                         total += chunk_size
-                    return (b"".join(chunks), 200, "")
+                    return (total, 200, "")
 
-                if cl_values:
-                    stripped_cls = [v.strip() for v in cl_values]
-                    if any(not _STRICT_DECIMAL_RE.fullmatch(v) for v in stripped_cls):
-                        return (None, 400, "Invalid Content-Length")
-                    if len(set(stripped_cls)) > 1:
-                        return (None, 400, "Conflicting Content-Length headers")
-                    content_len = int(stripped_cls[0])
-                else:
-                    content_len = 0
+                if not cl_values:
+                    return (0, 200, "")
+                stripped_cls = [v.strip() for v in cl_values]
+                if any(not _STRICT_DECIMAL_RE.fullmatch(v) for v in stripped_cls):
+                    return (0, 400, "Invalid Content-Length")
+                if len(set(stripped_cls)) > 1:
+                    return (0, 400, "Conflicting Content-Length headers")
+                content_len = int(stripped_cls[0])
                 if content_len > _MAX_PROXY_BODY_BYTES:
-                    return (None, 413, "Payload too large for buckettrace proxy")
-                body = self.rfile.read(content_len) if content_len > 0 else b""
-                if len(body) != content_len:
-                    return (None, 400, "Truncated request body")
-                return (body, 200, "")
+                    return (0, 413, "Payload too large for buckettrace proxy")
+                if not self._copy_body(spool, content_len):
+                    return (0, 400, "Truncated request body")
+                return (content_len, 200, "")
 
             def _normalize_request_path(self) -> str | None:
                 raw_path = self.path or ""
@@ -351,6 +375,19 @@ class StorageEndpointProxy:
                         rel += f"?{p.query}"
                     return rel
                 return None
+
+            def _through_proxy(self, location: str) -> str:
+                """Keep redirects and GCS resumable-upload sessions on the proxy."""
+                try:
+                    target = urlsplit(location)
+                    port = target.port or (443 if target.scheme == "https" else 80)
+                except ValueError:
+                    return location
+                upstream = (proxy.upstream_scheme, proxy.upstream_host, proxy.upstream_port)
+                if (target.scheme.lower(), (target.hostname or "").lower(), port) != upstream:
+                    return location
+                own = urlsplit(proxy.endpoint_url)
+                return urlunsplit((own.scheme, own.netloc, target.path, target.query, target.fragment))
 
             def _handle_any(self) -> None:
                 # Close connection after error/proxy to guarantee zero HTTP/1.1 framing desync
@@ -417,14 +454,15 @@ class StorageEndpointProxy:
                     self._send_blocked("s3", msg)
                     return
 
-                if not proxy._body_sem.acquire(timeout=_BODY_SEM_TIMEOUT):
-                    self.send_error(503, "Proxy busy: too many concurrent requests")
-                    return
+                spool = tempfile.SpooledTemporaryFile(max_size=_BODY_MEMORY_BYTES)
                 try:
-                    body, read_status, read_err = self._read_request_body()
-                    if body is None:
+                    body_len, read_status, read_err = self._read_request_body(spool)
+                    if read_err:
                         self.send_error(read_status, read_err)
                         return
+                    spool.seek(0)
+                    sample = spool.read(_BODY_SAMPLE_BYTES)
+                    spool.seek(0)
 
                     req_headers = {k: v for k, v in self.headers.items()}
                     # Detect in-process Python hook deduplication nonce (constant-time) and strip before forwarding
@@ -450,7 +488,7 @@ class StorageEndpointProxy:
                         target_url,
                         parse_headers,
                         custom_hosts=custom_hosts,
-                        body=body,
+                        body=sample,
                         resumable_uris=proxy.recorder.resumable_map(),
                     )
 
@@ -475,7 +513,7 @@ class StorageEndpointProxy:
                                     is_mutating=True,
                                     blocked=True,
                                     block_rule="proxy-unclassified-mutating",
-                                    bytes_prevented=len(body),
+                                    bytes_prevented=body_len,
                                     status_code=403,
                                     caller_file="proxy-client",
                                     caller_line=0,
@@ -493,7 +531,7 @@ class StorageEndpointProxy:
                         try:
                             would_block, block_rule = proxy.recorder.check_policy(
                                 parsed,
-                                bytes_attempted=len(body) if parsed.is_mutating else 0,
+                                bytes_attempted=body_len if parsed.is_mutating else 0,
                                 hook_source="proxy",
                                 caller=("proxy-client", 0, method),
                             )
@@ -508,36 +546,38 @@ class StorageEndpointProxy:
                         if k.lower() not in _HOP_BY_HOP and k.lower() not in {"host", "content-length"}
                     }
                     default_port = 443 if proxy.upstream_scheme == "https" else 80
-                    fwd_headers["Host"] = (
+                    upstream_netloc = (
                         up_host_bracketed
                         if proxy.upstream_port == default_port
                         else f"{up_host_bracketed}:{proxy.upstream_port}"
                     )
-                    if body:
-                        fwd_headers["Content-Length"] = str(len(body))
+                    # The client signed the address it connected to. Changing a signed Host makes MinIO
+                    # and every other server that checks signatures answer SignatureDoesNotMatch.
+                    keep_host = bool(host_vals) and _host_is_signed(req_headers, req_path)
+                    fwd_headers["Host"] = host_vals[0] if keep_host else upstream_netloc
+                    if body_len:
+                        fwd_headers["Content-Length"] = str(body_len)
 
                     conn_cls = (
                         _PinnedHTTPSConnection
                         if proxy.upstream_scheme == "https"
                         else _PinnedHTTPConnection
                     )
-                    conn = conn_cls(proxy.upstream_host, proxy.upstream_port, timeout=30)
+                    conn = conn_cls(proxy.upstream_host, proxy.upstream_port, timeout=300)
                     status_code = 502
                     resp_bytes_count = 0
                     xml_sniff = bytearray()
                     resp_headers_list: list[tuple[str, str]] = []
                     err_msg = ""
-                    body_len = len(body)
                     try:
                         with _nested_hook_guard():
                             conn.request(
-                                method, req_path, body=body if body else None, headers=fwd_headers
+                                method, req_path, body=spool if body_len else None, headers=fwd_headers
                             )
-                            body = b""  # Release request buffer immediately once flushed to upstream
                             resp = conn.getresponse()
                             status_code = resp.status
                             resp_headers_list = [
-                                (k, v)
+                                (k, self._through_proxy(v) if k.lower() == "location" else v)
                                 for k, v in resp.getheaders()
                                 if k.lower() not in _HOP_BY_HOP
                             ]
@@ -571,7 +611,7 @@ class StorageEndpointProxy:
                     finally:
                         conn.close()
                 finally:
-                    proxy._body_sem.release()
+                    spool.close()
 
                 if parsed is not None and not already_traced:
                     upload_id = parsed.upload_id
@@ -681,7 +721,7 @@ class StorageEndpointProxy:
             do_PATCH = _handle_any
             do_OPTIONS = _handle_any
 
-        server_cls = _IPv6ThreadingHTTPServer if ":" in host else http.server.ThreadingHTTPServer
+        server_cls = _IPv6ThreadingHTTPServer if ":" in host else _ProxyServer
         return server_cls((host, port), _Handler)
 
     def start(self) -> None:

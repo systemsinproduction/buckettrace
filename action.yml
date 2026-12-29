@@ -41,9 +41,13 @@ inputs:
     required: false
     default: ""
   allow-native-untraced:
-    description: "Set to 'true' to acknowledge loaded C++/Rust native storage engines (polars, duckdb, pyarrow.fs)."
+    description: "Set to 'true' to acknowledge loaded C++/Rust native storage engines (polars, duckdb)."
     required: false
     default: "false"
+  allow-untraced:
+    description: "Comma-separated engines or programs to accept although buckettrace cannot see into them (e.g. 'duckdb,make')."
+    required: false
+    default: ""
   proxy-upstream:
     description: "Optional MinIO/LocalStack/GCS emulator URL for local loopback proxy."
     required: false
@@ -117,13 +121,13 @@ inputs:
     required: false
     default: "buckettrace-receipt.json"
   buckettrace-version:
-    description: "PyPI version specifier for buckettrace (e.g. '==0.1.0', or local path '.' for testing)."
+    description: "PyPI version specifier for buckettrace (e.g. '==0.2.0', or local path '.' for testing)."
     required: false
-    default: "==0.1.0"
+    default: "==0.2.0"
 
 outputs:
   status:
-    description: "buckettrace verdict (CLEAN, WARNING, BLOCKED, AUDIT_VIOLATION, BUDGET_EXCEEDED)."
+    description: "buckettrace verdict (CLEAN, WARNING, INCOMPLETE, BLOCKED, AUDIT_VIOLATION, BUDGET_EXCEEDED)."
     value: ${{ steps.run.outputs.status }}
   blocked-calls:
     description: "Number of write/delete calls blocked."
@@ -218,6 +222,7 @@ runs:
         BT_BUCKET_REGIONS: ${{ inputs.bucket-regions }}
         BT_CUSTOM_HOST: ${{ inputs.custom-host }}
         BT_ALLOW_NATIVE_UNTRACED: ${{ inputs.allow-native-untraced }}
+        BT_ALLOW_UNTRACED: ${{ inputs.allow-untraced }}
         BT_PROXY_UPSTREAM: ${{ inputs.proxy-upstream }}
         BT_FAIL_ON_AUDIT: ${{ inputs.fail-on-audit }}
         BT_RUNS_PER_MONTH: ${{ inputs.runs-per-month }}
@@ -267,6 +272,8 @@ runs:
             args.append("--fail-on-audit")
         if allow_native:
             args.append("--allow-native-untraced")
+        for name in [x.strip() for x in os.environ["BT_ALLOW_UNTRACED"].split(",") if x.strip()]:
+            args += ["--allow-untraced", name]
         for pat in [x.strip() for x in os.environ["BT_DENY_WRITE"].split(",") if x.strip()]:
             args += ["--deny-write", pat]
         for pat in [x.strip() for x in os.environ["BT_ALLOW_WRITE"].split(",") if x.strip()]:
@@ -340,7 +347,7 @@ runs:
                 c = data.get("cost") or {}
                 r = data.get("receipt") or {}
                 status_val = _clean_output(data.get("status", "UNKNOWN"))
-                if status_val not in {"CLEAN", "WARNING", "BLOCKED", "AUDIT_VIOLATION", "BUDGET_EXCEEDED"}:
+                if status_val not in {"CLEAN", "WARNING", "INCOMPLETE", "BLOCKED", "AUDIT_VIOLATION", "BUDGET_EXCEEDED"}:
                     status_val = "UNKNOWN"
                 blocked_val = int(s.get("blocked_calls", 0))
                 total_val = int(s.get("total_calls", 0))

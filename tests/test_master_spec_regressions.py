@@ -234,8 +234,10 @@ def test_spec_p0_3_botocore_and_aiobotocore_redirect_blocked() -> None:
             assert "s3://prod-lake/pwn.parquet" in str(exc.value)
 
         assert prod_hits == []
-        # P2-4: Hop 1 was aborted by blocked Hop 2 -> put_calls == 0, blocked_calls == 1!
-        assert session.report.put_calls == 0
+        # The first PUT reached the server, which answered it with the redirect. Only the second one was
+        # blocked. Until 0.1.0 the first one was missing from the report.
+        assert session.report.put_calls == 1
+        assert [e.key for e in session.report.events if not e.blocked] == ["start.parquet"]
         assert session.report.blocked_calls == 1
     finally:
         bt_hooks._PATCHED_TARGETS.discard("urllib3.connectionpool")
@@ -476,7 +478,8 @@ def test_spec_p0_5_strict_receipts_unguarded_audit_uninstrumented_and_os_exit(tm
     )
     assert ver_echo.returncode == 2
 
-    # 4. Child calling os._exit(0) (unflushed init marker) -> fail closed exit 2 & verified=False!
+    # 4. A child that skips its exit handlers with os._exit(0) still counts: since 0.2.0 every call is
+    #    on disk the moment it happens, so nothing is lost and there is nothing to fail closed about.
     exit_r = tmp_path / "osexit-receipt.json"
     p_exit = subprocess.run(
         [
@@ -491,7 +494,11 @@ def test_spec_p0_5_strict_receipts_unguarded_audit_uninstrumented_and_os_exit(tm
             "--",
             sys.executable,
             "-c",
-            "import os; os._exit(0)",
+            "import os, urllib.request\n"
+            "try: urllib.request.urlopen(urllib.request.Request("
+            "'https://prod-x.s3.amazonaws.com/a', data=b'1', method='PUT'))\n"
+            "except Exception: pass\n"
+            "os._exit(0)",
         ],
         capture_output=True,
         text=True,
@@ -499,8 +506,9 @@ def test_spec_p0_5_strict_receipts_unguarded_audit_uninstrumented_and_os_exit(tm
     )
     assert p_exit.returncode == 2
     exit_data = json.loads(exit_r.read_text(encoding="utf-8"))
-    assert exit_data["instrumented"] is False
-    assert exit_data["verified_zero_protected_writes"] is False
+    assert exit_data["mutating_calls_blocked"] == 1
+    assert exit_data["instrumented"] is True
+    assert exit_data["verified_zero_protected_writes"] is True
 
     # 5. Clean guarded Python process -> instrumented=True, verified=True, verify-receipt exits 0!
     ok_r = tmp_path / "ok-receipt.json"
@@ -1048,7 +1056,8 @@ def test_reaudit_p0_custom_host_storage_v1_substring_and_sdk_putrequest_blocked(
         region="europe-west10",
         status_code=200,
     )
-    assert event_egress_cost(gcs_read, compute_region="us-central1") == pytest.approx(0.02, abs=1e-6)
+    # Google charges $0.05/GiB between Europe and North America, not the $0.02 used inside one area
+    assert event_egress_cost(gcs_read, compute_region="us-central1") == pytest.approx(0.05, abs=1e-6)
 
     # verify-receipt rejects unexpected extra keys
     rep_ok = buckettrace.demo.build_demo_report()
@@ -1307,23 +1316,6 @@ def test_final_pass_p1_c_and_proxy_hardening(monkeypatch: pytest.MonkeyPatch) ->
                 resp_tr = s.recv(4096)
                 assert b"400" in resp_tr
 
-            # P2-11: Semaphore saturation returns 503 promptly (wait deterministically for all slots)
-            monkeypatch.setattr(proxy_mod, "_BODY_SEM_TIMEOUT", 0.05)
-            acquired = 0
-            for _ in range(proxy_mod._MAX_CONCURRENT_LARGE_BODIES):
-                assert proxy._body_sem.acquire(timeout=2.0)
-                acquired += 1
-            try:
-                with socket.create_connection(("127.0.0.1", proxy.port), timeout=3) as s:
-                    s.sendall(
-                        f"GET /scratch-dev/busy.txt HTTP/1.1\r\n"
-                        f"Host: 127.0.0.1:{proxy.port}\r\n\r\n".encode("ascii")
-                    )
-                    resp_busy = s.recv(4096)
-                    assert b"503" in resp_busy
-            finally:
-                for _ in range(acquired):
-                    proxy._body_sem.release()
         finally:
             proxy.stop()
 
@@ -1541,7 +1533,8 @@ def test_v010_native_engine_detection_partial_coverage_and_allow_flag(
     assert ok_sess.report.receipt.verified_zero_protected_writes is True
     monkeypatch.undo()
 
-    # 3. Subprocess `buckettrace run` detects native engine ('duckdb') in child, warns without breaking exit 0
+    # 3. Subprocess `buckettrace run` detects native engine ('duckdb') in child and, with write rules on,
+    #    exits 2: nobody checked what that engine wrote (0.1.0 only warned)
     rec_child = tmp_path / "child-partial-receipt.json"
     trace_child = tmp_path / "child-partial-trace.json"
     p_child = subprocess.run(
@@ -1564,9 +1557,10 @@ def test_v010_native_engine_detection_partial_coverage_and_allow_flag(
         text=True,
         check=False,
     )
-    assert p_child.returncode == 0
+    assert p_child.returncode == 2
+    assert "--allow-untraced duckdb" in p_child.stderr
     assert "Native storage engine(s) detected (duckdb)" in p_child.stderr
-    assert "PARTIAL COVERAGE" in p_child.stdout
+    assert "PARTIAL COVERAGE" in p_child.stderr
     rec_data = json.loads(rec_child.read_text(encoding="utf-8"))
     assert rec_data["unmonitored_native_modules"] == ["duckdb"]
     assert rec_data["verified_zero_protected_writes"] is False
@@ -1710,7 +1704,7 @@ def test_v010_x_amz_bucket_region_capture_and_bucket_regions_config(tmp_path: Pa
         "s3://legacy-archive": "eu-west-1",
     }
 
-    # Global storage.googleapis.com read with empty ev.region resolves via [bucket_regions] -> $0.02/GiB!
+    # Global storage.googleapis.com read with empty ev.region resolves via [bucket_regions] -> $0.05/GiB!
     gcs_ev = StorageEvent(
         timestamp="2026-12-28T00:00:00Z",
         provider="gcs",
@@ -1735,7 +1729,7 @@ def test_v010_x_amz_bucket_region_capture_and_bucket_regions_config(tmp_path: Pa
     )
     assert rep_gcs.events[0].region == "europe-west1"
     assert rep_gcs.cost.egress_warning_bytes == 1024**3
-    assert rep_gcs.cost.egress_est_cost_usd == pytest.approx(0.02, abs=1e-6)
+    assert rep_gcs.cost.egress_est_cost_usd == pytest.approx(0.05, abs=1e-6)
     assert "CROSS_REGION_EGRESS" in {a.code for a in rep_gcs.anti_patterns}
 
     # `buckettrace report` restores bucket_regions from trace.json AND accepts --bucket-region override
@@ -1749,7 +1743,7 @@ def test_v010_x_amz_bucket_region_capture_and_bucket_regions_config(tmp_path: Pa
     )
     assert p_rep_gcs.returncode == 0
     assert "cross-region read" in p_rep_gcs.stdout
-    assert "$0.0200/run" in p_rep_gcs.stdout
+    assert "$0.0500/run" in p_rep_gcs.stdout
 
     # Fail-closed validation for malformed bucket_regions / --bucket-region specs
     for bad_spec in (
@@ -1909,7 +1903,7 @@ def test_v010_final_six_p2_polish_items(tmp_path: Path) -> None:
     # P2-6: HTML strict r.instrumented === true, no 'pass' class when nativeMods > 0, _md_code escaping, 8-decimal tiny diff
     html_p6 = render_html_report(rep_base)
     assert "const isInstrumented = r.instrumented === true;" in html_p6
-    assert "else if (isInstrumented && nativeMods.length === 0)" in html_p6
+    assert "else if (sawEverything)" in html_p6
 
     rep_weird_mod = analyze_events(
         [],

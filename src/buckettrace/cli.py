@@ -3,40 +3,63 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import math
 import os
 import re
 import secrets
-import shlex
+import shutil
+import signal
 import subprocess  # nosec B404
 import sys
-import tempfile
 import time
 import tomllib
 import webbrowser
 from pathlib import Path
 from typing import Any
 
-from buckettrace.analyzer import analyze_events, diff_report_dicts
+from buckettrace.analyzer import RECEIPT_SCHEMA_VERSION, analyze_events, diff_report_dicts
+from buckettrace.children import (
+    delete_folder,
+    hook_environment,
+    inherited_layers,
+    new_root_folder,
+    write_layers,
+)
 from buckettrace.demo import build_demo_report
 from buckettrace.hooks import TraceRecorder, __version__
-from buckettrace.models import StorageEvent, atomic_write_text
+from buckettrace.journal import (
+    STILL_RUNNING,
+    CollectedTraces,
+    StartedChild,
+    collect_traces,
+    still_running,
+)
+from buckettrace.models import StorageEvent, TraceReport, atomic_write_text
 from buckettrace.policy import (
     BudgetConfig,
     PolicyConfig,
     load_policy_toml,
     parse_bucket_region_spec,
 )
+from buckettrace.processes import (  # noqa: F401  # The flag check is part of the CLI's behaviour
+    _check_python_isolation_flags,
+    inspect_command,
+    lost_hooks,
+)
 from buckettrace.proxy import StorageEndpointProxy
 from buckettrace.reports import (
+    allow_hint,
+    coverage_notes,
     render_diff_markdown,
     render_diff_terminal,
     render_html_report,
     render_markdown_report,
     render_terminal_summary,
 )
+from buckettrace.signals import GroupWatch, end_like, wait_for
 
 _REQUIRED_RECEIPT_KEYS = frozenset(
     {
@@ -49,6 +72,10 @@ _REQUIRED_RECEIPT_KEYS = frozenset(
         "allow_write",
         "instrumented",
         "unmonitored_native_modules",
+        "unmonitored_programs",
+        "acknowledged_untraced",
+        "uncounted_clients",
+        "proxy_upstream",
         "total_calls",
         "mutating_calls_allowed",
         "mutating_calls_blocked",
@@ -98,6 +125,7 @@ def _merge_policy(args: argparse.Namespace) -> PolicyConfig:
     allow_native_untraced = bool(
         base.allow_native_untraced or getattr(args, "allow_native_untraced", False)
     )
+    allow_untraced = list(base.allow_untraced) + list(getattr(args, "allow_untraced", None) or [])
 
     mode = getattr(args, "mode", None) or base.mode
     read_only = bool(base.read_only or getattr(args, "read_only", False))
@@ -142,6 +170,7 @@ def _merge_policy(args: argparse.Namespace) -> PolicyConfig:
         compute_region=compute_region,
         custom_hosts=custom_hosts,
         allow_native_untraced=allow_native_untraced,
+        allow_untraced=allow_untraced,
         bucket_regions=bucket_regions,
         runs_per_month=runs_per_month,
         workers=workers,
@@ -150,278 +179,56 @@ def _merge_policy(args: argparse.Namespace) -> PolicyConfig:
     )
 
 
-_PYTHON_ISOLATION_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "pwsh", "powershell", "powershell.exe"})
-_PYTHON_ISOLATION_ENV_VARS = frozenset(
-    {
-        "PYTHONPATH",
-        "BUCKETTRACE_CONFIG",
-        "BUCKETTRACE_TRACE_DIR",
-        "BUCKETTRACE_PKG_PARENT",
-        "BUCKETTRACE_PROXY_URL",
-        "BUCKETTRACE_TRACE_NONCE",
-        "AWS_ENDPOINT_URL",
-        "AWS_ENDPOINT_URL_S3",
-        "STORAGE_EMULATOR_HOST",
-    }
-)
-_PYTHON_LONG_VAL_FLAGS = frozenset({"--check-hash-based-pycs"})
-_ISOLATION_VAR_ALT = "|".join(sorted(_PYTHON_ISOLATION_ENV_VARS))
-_SHELL_ISOLATION_RE = re.compile(
-    rf"(?:^|[;&|\n]\s*)(?:"
-    rf"(?:env\s+(?:-[a-zA-Z]*i|--ignore-environment)\b)"
-    rf"|(?:env\s+[^\n;&|]*(?:-u\s*(?:{_ISOLATION_VAR_ALT})\b|--unset(?:=|\s+)(?:{_ISOLATION_VAR_ALT})\b))"
-    rf"|(?:(?:export\s+|unset\s+|env\s+)?(?:{_ISOLATION_VAR_ALT})(?:=|\b))"
-    rf"|(?:(?:[\w./\\-]+)?(?:python[\d.]*|py(?:\.exe)?)\s+(?:-[a-zA-Z0-9]*[IES]\b))"
-    rf")"
-)
+_WHY_NOT = {
+    "flag": (
+        "Error: wrapped Python invocation uses -I, -E, or -S, which disables PYTHONPATH/sitecustomize "
+        "and would silently bypass buckettrace hooks. Remove the flag or use --proxy-upstream."
+    ),
+    "variables": (
+        "Error: this command replaces PYTHONPATH or clears the environment, which would silently bypass "
+        "buckettrace hooks. Set the variable in front of buckettrace instead, as in "
+        "`PYTHONPATH=src buckettrace run -- python job.py`, or keep the old value: PYTHONPATH=src:$PYTHONPATH."
+    ),
+}
 
 
-def _is_python_exe(token: str) -> bool:
-    exe = Path(token).name.lower()
-    return exe.startswith("python") or exe in {"py", "py.exe", "pyw", "pyw.exe"}
+def _reach_proxy_directly(env: dict[str, str]) -> None:
+    """Keep requests to our own local proxy away from a company proxy named in the environment."""
+    if not any(k.lower() in {"http_proxy", "https_proxy", "all_proxy"} and v for k, v in env.items()):
+        return
+    given = {key: env.get(key, "") for key in ("no_proxy", "NO_PROXY")}
+    for key, value in given.items():
+        current = value or next((v for v in given.values() if v), "")
+        if current.strip() != "*":
+            env[key] = ",".join([*([current] if current else []), "127.0.0.1", "localhost"])
 
 
-def _unwrap_command_prefix(cmd: list[str]) -> tuple[list[str], bool]:
-    """Strip common command wrappers (env, uv run, poetry run, nice, timeout, exec).
-
-    Returns ``(remaining_cmd, forces_bypass)`` where ``forces_bypass=True`` means the wrapper
-    itself strips instrumentation env vars (e.g. ``env -i`` or ``env -u PYTHONPATH``).
-    """
-    cur = list(cmd)
-    while cur:
-        exe = Path(cur[0]).name.lower()
-        if exe == "env":
-            idx = 1
-            while idx < len(cur):
-                tok = cur[idx]
-                if tok == "--":
-                    idx += 1
-                    break
-                if tok in {"-i", "--ignore-environment"} or (
-                    tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:]
-                ):
-                    return ([], True)
-                if tok in {"-u", "--unset"}:
-                    if idx + 1 < len(cur) and cur[idx + 1] in _PYTHON_ISOLATION_ENV_VARS:
-                        return ([], True)
-                    idx += 2
-                    continue
-                if tok.startswith("-u") and len(tok) > 2:
-                    if tok[2:] in _PYTHON_ISOLATION_ENV_VARS:
-                        return ([], True)
-                    idx += 1
-                    continue
-                if tok.startswith("--unset="):
-                    if tok.split("=", 1)[1] in _PYTHON_ISOLATION_ENV_VARS:
-                        return ([], True)
-                    idx += 1
-                    continue
-                if tok in {"-S", "--split-string"} and idx + 1 < len(cur):
-                    try:
-                        split_toks = shlex.split(cur[idx + 1])
-                    except ValueError:
-                        return ([], True)
-                    cur = split_toks + cur[idx + 2 :]
-                    idx = 0
-                    break
-                if tok.startswith("--split-string="):
-                    try:
-                        split_toks = shlex.split(tok.split("=", 1)[1])
-                    except ValueError:
-                        return ([], True)
-                    cur = split_toks + cur[idx + 1 :]
-                    idx = 0
-                    break
-                if tok.startswith("-") and not tok.startswith("--") and "S" in tok[1:]:
-                    s_pos = tok.index("S", 1)
-                    rest_after_s = tok[s_pos + 1 :]
-                    if rest_after_s:
-                        try:
-                            split_toks = shlex.split(rest_after_s)
-                        except ValueError:
-                            return ([], True)
-                        cur = split_toks + cur[idx + 1 :]
-                    elif idx + 1 < len(cur):
-                        try:
-                            split_toks = shlex.split(cur[idx + 1])
-                        except ValueError:
-                            return ([], True)
-                        cur = split_toks + cur[idx + 2 :]
-                    else:
-                        return ([], True)
-                    idx = 0
-                    break
-                if tok in {"-C", "--chdir"}:
-                    idx += 2
-                    continue
-                if tok.startswith(("-C", "--chdir=")):
-                    idx += 1
-                    continue
-                if tok.startswith("-"):
-                    idx += 1
-                    continue
-                if "=" in tok and not tok.startswith("="):
-                    if tok.split("=", 1)[0] in _PYTHON_ISOLATION_ENV_VARS:
-                        return ([], True)
-                    idx += 1
-                    continue
-                break
-            cur = cur[idx:]
-            continue
-        if exe in {"uv", "poetry", "pipenv", "conda"}:
-            # Find 'run' subcommand and skip wrapper flags until inner executable
-            if "run" in cur[1:4]:
-                run_pos = cur.index("run", 1, 4)
-                idx = run_pos + 1
-                while idx < len(cur):
-                    tok = cur[idx]
-                    if tok == "--":
-                        idx += 1
-                        break
-                    if tok.startswith("-"):
-                        # Value-taking flags like --with / --group / --extra / --package / --env-file
-                        if "=" not in tok and tok in {
-                            "-n",
-                            "-p",
-                            "-w",
-                            "-C",
-                            "--name",
-                            "--prefix",
-                            "--python",
-                            "--with",
-                            "--with-editable",
-                            "--with-requirements",
-                            "--group",
-                            "--only-group",
-                            "--no-group",
-                            "--extra",
-                            "--package",
-                            "--directory",
-                            "--cwd",
-                            "--project",
-                            "--env-file",
-                        }:
-                            idx += 2
-                        else:
-                            idx += 1
-                        continue
-                    break
-                cur = cur[idx:]
-                continue
-        if exe in {"exec", "nice", "nohup"}:
-            idx = 1
-            while idx < len(cur) and cur[idx].startswith("-"):
-                if cur[idx] in {"-n"} and idx + 1 < len(cur):
-                    idx += 2
-                else:
-                    idx += 1
-            cur = cur[idx:]
-            continue
-        if exe == "timeout":
-            idx = 1
-            while idx < len(cur) and cur[idx].startswith("-"):
-                if cur[idx] in {"-s", "-k", "--signal", "--kill-after"} and idx + 1 < len(cur):
-                    idx += 2
-                else:
-                    idx += 1
-            if idx < len(cur):
-                idx += 1  # skip duration positional arg
-            cur = cur[idx:]
-            continue
-        break
-    return (cur, False)
+def _print_json(report: TraceReport) -> None:
+    try:
+        print(json.dumps(report.to_dict(), indent=2, allow_nan=False), flush=True)
+    except BrokenPipeError:
+        _drop_stdout()  # The exit code still has to tell how the run went
 
 
-def _check_python_isolation_flags(cmd: list[str]) -> bool:
-    """Return True if cmd launches python with -I/-E/-S or strips env vars (e.g. env -i)."""
-    if not cmd:
-        return False
-    inner, forced_bypass = _unwrap_command_prefix(cmd)
-    if forced_bypass:
-        return True
-    if not inner:
-        return False
+def _drop_stdout() -> None:
+    """The reader has gone, as with ``| head``. Without this Python complains once more at exit."""
+    os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
-    exe = Path(inner[0]).name.lower()
-    if exe in _PYTHON_ISOLATION_SHELLS:
-        for i, tok in enumerate(inner[1:], start=1):
-            is_c_flag = tok.lower() in {"-c", "/c"} or (
-                tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]
-            )
-            if is_c_flag and i + 1 < len(inner):
-                script = inner[i + 1]
-                if _SHELL_ISOLATION_RE.search(script):
-                    return True
-                for seg in re.split(r"[;&|\n]+", script):
-                    seg_s = seg.strip()
-                    if not seg_s:
-                        continue
-                    try:
-                        sub_toks = shlex.split(seg_s)
-                    except ValueError:
-                        continue
-                    if not sub_toks:
-                        continue
-                    # Strip POSIX shell compound lead keywords (e.g. `if true; then python3 -I job.py; fi`)
-                    while sub_toks and sub_toks[0] in {
-                        "if",
-                        "then",
-                        "else",
-                        "elif",
-                        "do",
-                        "while",
-                        "until",
-                        "!",
-                        "{",
-                        "(",
-                    }:
-                        sub_toks = sub_toks[1:]
-                    if not sub_toks:
-                        continue
-                    # Detect inline VAR=... prefixes (e.g. `PYTHONPATH= python3 job.py`)
-                    for st in sub_toks:
-                        if "=" in st and not st.startswith(("-", "=")):
-                            if st.split("=", 1)[0] in _PYTHON_ISOLATION_ENV_VARS:
-                                return True
-                            continue
-                        break
-                    if _check_python_isolation_flags(sub_toks):
-                        return True
-        return False
 
-    if not _is_python_exe(inner[0]):
-        return False
-    idx = 1
-    while idx < len(inner):
-        tok = inner[idx]
-        if tok == "--" or not tok.startswith("-") or tok == "-":
-            break
-        if tok.startswith("--"):
-            if tok in _PYTHON_LONG_VAL_FLAGS:
-                idx += 2
-            else:
-                idx += 1
-            continue
-        # Step through single-char flags cleanly, respecting value-taking flags (-W, -X, -c, -m)
-        chars = tok[1:]
-        pos = 0
-        stop_all = False
-        while pos < len(chars):
-            ch = chars[pos]
-            if ch in {"I", "E", "S"}:
-                return True
-            if ch in {"c", "m"}:
-                stop_all = True
-                break
-            if ch in {"W", "X"}:
-                if pos == len(chars) - 1:
-                    idx += 1
-                break
-            pos += 1
-        if stop_all:
-            break
-        idx += 1
-    return False
+def _start_command(cmd: list[str], env: dict[str, str]) -> subprocess.Popen[bytes]:
+    """Start the command as a shell would, which runs a script without a ``#!`` line itself."""
+    if hasattr(signal, "SIGCHLD") and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # Else the system forgets how the command ended
+    try:
+        return subprocess.Popen(cmd, env=env, close_fds=os.name == "nt")  # nosec B603
+    except OSError as exc:
+        if exc.errno != errno.ENOEXEC or os.name == "nt":
+            raise
+        path = shutil.which(cmd[0]) or cmd[0]
+        with open(path, "rb") as file:
+            if b"\0" in file.read(512):
+                raise  # A program for another machine
+        return subprocess.Popen(["/bin/sh", path, *cmd[1:]], env=env, close_fds=False)  # nosec B603
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -441,40 +248,31 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
-    if _check_python_isolation_flags(cmd) and not args.proxy_upstream:
-        print(
-            "Error: wrapped Python invocation uses -I, -E, or -S, which disables PYTHONPATH/sitecustomize "
-            "and would silently bypass buckettrace hooks. Remove the flag or use --proxy-upstream.",
-            file=sys.stderr,
-        )
+    reason = "" if args.proxy_upstream else lost_hooks(cmd)
+    if reason:
+        print(_WHY_NOT[reason], file=sys.stderr)
         return 2
-
-    bootstrap_dir = str((Path(__file__).resolve().parent / "_bootstrap").resolve())
-    pkg_parent = str(Path(__file__).resolve().parent.parent.resolve())
 
     proxy: StorageEndpointProxy | None = None
     proxy_recorder = TraceRecorder(policy, command=cmd)
-    trace_nonce = ""
 
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="buckettrace-") as tmpdir:
-        tmp_path = Path(tmpdir)
-        cfg_file = tmp_path / "policy.json"
+    watch = GroupWatch(cmd)
+    tmp_path = new_root_folder("run")
+    left_running = False
+    try:
+        cfg_file = tmp_path / "guards.json"
         trace_dir = tmp_path / "traces"
-        trace_dir.mkdir(parents=True, exist_ok=True)
+        trace_dir.mkdir()
 
         env = os.environ.copy()
-        env["BUCKETTRACE_CONFIG"] = str(cfg_file)
-        env["BUCKETTRACE_TRACE_DIR"] = str(trace_dir)
-        env["BUCKETTRACE_PKG_PARENT"] = pkg_parent
+        try:
+            outer_guards = inherited_layers()
+        except (OSError, ValueError) as exc:
+            print(f"Error: cannot read the guard this command runs under: {exc}", file=sys.stderr)
+            return 2
 
-        # Prepend ONLY the isolated _bootstrap dir (never site-packages) so child venvs stay clean
-        existing_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = (
-            f"{bootstrap_dir}{os.pathsep}{existing_pp}" if existing_pp else bootstrap_dir
-        )
-
-        # Start optional proxy BEFORE writing policy.json so proxy's loopback host:port is
+        # Start optional proxy BEFORE writing the config so proxy's loopback host:port is
         # automatically registered in custom_hosts for exact Python file:line attribution!
         if args.proxy_upstream:
             trace_nonce = secrets.token_hex(16)
@@ -493,14 +291,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
             env["AWS_ENDPOINT_URL_S3"] = proxy.endpoint_url
             env["STORAGE_EMULATOR_HOST"] = proxy.endpoint_url
             env["BUCKETTRACE_PROXY_URL"] = proxy.endpoint_url
+            env["BUCKETTRACE_PROXY_UPSTREAM"] = args.proxy_upstream
             env["BUCKETTRACE_TRACE_NONCE"] = trace_nonce
+            _reach_proxy_directly(env)
 
-        atomic_write_text(cfg_file, json.dumps(policy.to_dict()), mode=0o600)
+        own_guard = {"kind": "run", "policy": policy.to_dict(), "trace_dir": str(trace_dir)}
+        write_layers(cfg_file, [*outer_guards, own_guard])
+        env.update(hook_environment(cfg_file, str(trace_dir), env, scope="run"))
 
+        launch = inspect_command(cmd, env=env)
         try:
             # Executes user-supplied command directly with shell=False.
-            proc = subprocess.run(cmd, env=env, check=False)  # nosec B603
-            child_rc = int(proc.returncode)
+            # It keeps the files a shell opened for it, as in `python load.py <(gunzip -c data.gz)`.
+            with _start_command(cmd, env) as proc:
+                ended = wait_for(proc, watch)
+                child_rc = ended if ended >= 0 else 128 - ended
         except OSError as exc:
             print(f"Error executing command {cmd[0]!r}: {exc}", file=sys.stderr)
             return 2
@@ -509,67 +314,37 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 proxy.stop()
 
         elapsed = max(0.0, time.monotonic() - started)
+        own = CollectedTraces()
+        if launch.expect_label:
+            own.expected.append(StartedChild(proc.pid, launch.expect_label, "the command itself"))
+        own.named.extend((n, "the command itself") for n in launch.maybe if n != launch.expect_label)
+        own.behind.extend((n, "the command itself", sure) for n, sure in launch.behind)
+        left_running = still_running(collect_traces(trace_dir, own=own), patience=1.0)
+        traces = collect_traces(trace_dir, own=own, patience=0.0)
+    finally:
+        watch.close()
+        if not left_running:
+            delete_folder(tmp_path)
 
-        events: list[StorageEvent] = list(proxy_recorder.events())
-        corrupt_fragments = 0
-        init_ids: set[str] = set()
-        for init_file in sorted(trace_dir.glob("init-*.json")):
-            init_ids.add(init_file.stem[len("init-") :])
-
-        flushed_ids: set[str] = set()
-        child_native_mods: set[str] = set()
-        for trace_file in sorted(trace_dir.glob("trace-*.json")):
-            try:
-                raw = json.loads(trace_file.read_text(encoding="utf-8"))
-                if (
-                    not isinstance(raw, dict)
-                    or not isinstance(raw.get("events"), list)
-                    or raw.get("clean_exit") is not True
-                ):
-                    raise ValueError("malformed or incomplete trace fragment structure")
-                raw_native = raw.get("native_modules", [])
-                if not isinstance(raw_native, list) or not all(
-                    isinstance(m, str) for m in raw_native
-                ):
-                    raise ValueError("malformed native_modules list in trace fragment")
-                for m in raw_native:
-                    if m.strip():
-                        child_native_mods.add(m.strip())
-                for item in raw["events"]:
-                    events.append(StorageEvent.from_dict(item))
-                flushed_ids.add(trace_file.stem[len("trace-") :])
-            except Exception as exc:
-                corrupt_fragments += 1
-                print(
-                    f"Error: corrupt trace fragment {trace_file.name}: {exc}",
-                    file=sys.stderr,
-                )
-
-    unflushed_ids = init_ids - flushed_ids
-    proxy_active = proxy is not None
-    instrumented = (
-        corrupt_fragments == 0
-        and len(unflushed_ids) == 0
-        and (len(flushed_ids) > 0 or proxy_active)
-    )
-    unmonitored_native = (
-        [] if (proxy_active or policy.allow_native_untraced) else sorted(child_native_mods)
-    )
-    if unflushed_ids:
-        print(
-            f"buckettrace WARNING: {len(unflushed_ids)} instrumented child process(es) exited "
-            "without flushing trace events (e.g. os._exit/SIGKILL); zero-write receipt cannot be verified.",
-            file=sys.stderr,
-        )
-    if unmonitored_native:
-        print(
-            f"buckettrace WARNING: Native storage engine(s) detected ({', '.join(unmonitored_native)}) "
-            "without --proxy-upstream — C++/Rust HTTPS calls bypass Python HTTP hooks.",
-            file=sys.stderr,
-        )
-
+    for err in traces.errors:
+        print(f"Error: corrupt trace fragment {err}", file=sys.stderr)
+    events: list[StorageEvent] = [*proxy_recorder.events(), *traces.events]
     events.sort(key=lambda e: e.timestamp)
 
+    programs = {
+        **{name: "the command itself" for name in launch.gaps},
+        **traces.silent_programs(),
+        **traces.programs,
+    }
+    if left_running:
+        programs[STILL_RUNNING] = ""
+        print(
+            f"buckettrace: a process of this run goes on, and so does its guard. Its files stay in {tmp_path}",
+            file=sys.stderr,
+        )
+
+    # An inert command such as `echo` is no evidence of enforcement, but no gap either
+    instrumented = not traces.errors and (bool(traces.processes) or proxy is not None)
     report = analyze_events(
         events,
         policy=policy,
@@ -578,17 +353,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
         child_exit_code=child_rc,
         tool_version=__version__,
         instrumented=instrumented,
-        unmonitored_native_modules=unmonitored_native,
+        unmonitored_native_modules=traces.native_modules,
+        unmonitored_programs=programs,
+        uncounted_clients=traces.uncounted,
+        proxy_upstream=args.proxy_upstream,
     )
+    for line in coverage_notes(report):
+        print(f"buckettrace WARNING: {line}", file=sys.stderr)
 
     if not args.quiet:
-        print(
-            render_terminal_summary(report),
-            file=sys.stderr if args.json_stdout else sys.stdout,
-        )
+        # Standard output belongs to the command, whose output may go into a file or a pipe
+        print(render_terminal_summary(report), file=sys.stderr)
 
     if args.json_stdout:
-        print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
+        _print_json(report)
     if args.json_out:
         atomic_write_text(
             Path(args.json_out), json.dumps(report.to_dict(), indent=2, allow_nan=False)
@@ -602,12 +380,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
             Path(args.receipt_out), json.dumps(report.receipt.to_dict(), indent=2, allow_nan=False)
         )
 
-    has_enforce_guard = policy.mode == "enforce" and (
-        policy.read_only or bool(policy.deny_write) or bool(policy.allow_write)
-    )
-    if corrupt_fragments > 0:
+    if ended == -2:
+        end_like(ended)  # Does not come back, except on Windows
+    if traces.errors:
         return 2
-    if unflushed_ids and has_enforce_guard:
+    if report.write_guard_unproven:
+        print(
+            "buckettrace: exit 2, because write rules are on and something ran outside them. "
+            f"If it is safe, name it: {allow_hint(report.unseen)}",
+            file=sys.stderr,
+        )
         return 2
     if report.blocked_calls > 0 or report.budget_violations:
         return 2
@@ -664,6 +446,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
             bk, bv = parse_bucket_region_spec(spec)
             bucket_regions[bk] = bv
         allow_native_raw = bool(pol_extra.get("allow_native_untraced", False))
+        allow_untraced_raw = pol_extra.get("allow_untraced") or []
         # Fail closed: trace JSON missing 'instrumented' (or receipt.instrumented=False) must NOT claim True
         rec_raw = raw.get("receipt") if isinstance(raw.get("receipt"), dict) else {}
         top_inst = raw.get("instrumented")
@@ -671,22 +454,33 @@ def _cmd_report(args: argparse.Namespace) -> int:
         instrumented_val = (
             top_inst is True and (rec_inst is None or rec_inst is True)
         )
-        # Fail closed: union top-level AND receipt unmonitored_native_modules when present
-        native_union: set[str] = set()
-        for src_name, raw_native in (
-            ("unmonitored_native_modules", raw.get("unmonitored_native_modules")),
-            ("receipt.unmonitored_native_modules", rec_raw.get("unmonitored_native_modules")),
-        ):
-            if raw_native is None:
-                continue
-            if not isinstance(raw_native, list) or not all(
-                isinstance(m, str) for m in raw_native
-            ):
-                raise ValueError(f"{src_name} must be a list of strings")
-            for m in raw_native:
-                if m.strip():
-                    native_union.add(m.strip())
-        unmonitored_native = sorted(native_union)
+        # Fail closed: take gaps from the trace AND from its receipt, whichever names more
+        def named(key: str) -> set[str]:
+            found: set[str] = set()
+            for src_name, src in (("trace", raw), ("receipt", rec_raw)):
+                names = src.get(key)
+                if names is None:
+                    continue
+                if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                    raise ValueError(f"{src_name} {key} must be a list of strings")
+                found.update(n.strip() for n in names if n.strip())
+            return found
+
+        acknowledged = named("acknowledged_untraced")
+        vouched = {str(n).lower() for n in allow_untraced_raw}
+        native_names = named("unmonitored_native_modules")
+        callers_raw = raw.get("program_callers") if isinstance(raw.get("program_callers"), dict) else {}
+        program_names = {
+            n: str(callers_raw.get(n, "")) for n in named("unmonitored_programs")
+        }
+        # Keep vouched-for names visible in the new receipt
+        for name in acknowledged:
+            if name.lower() in vouched:
+                program_names[name] = ""
+            else:
+                native_names.add(name)
+        uncounted_names = named("uncounted_clients")
+        proxy_upstream = str(raw.get("proxy_upstream") or "")
         policy = PolicyConfig(
             mode=str(raw.get("mode", "enforce")),
             read_only=bool(raw.get("read_only", False)),
@@ -695,6 +489,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
             compute_region=args.compute_region or str(raw.get("compute_region", "")),
             custom_hosts=[str(h) for h in custom_hosts_raw],
             allow_native_untraced=allow_native_raw,
+            allow_untraced=[str(n) for n in allow_untraced_raw],
             bucket_regions=bucket_regions,
             runs_per_month=(
                 args.runs_per_month
@@ -720,7 +515,10 @@ def _cmd_report(args: argparse.Namespace) -> int:
         tool_version=str(raw.get("tool_version", __version__)),
         generated_at=str(raw.get("generated_at", "")) or None,
         instrumented=instrumented_val,
-        unmonitored_native_modules=unmonitored_native,
+        unmonitored_native_modules=native_names,
+        unmonitored_programs=program_names,
+        uncounted_clients=uncounted_names,
+        proxy_upstream=proxy_upstream,
     )
 
     if not args.quiet:
@@ -777,6 +575,15 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         print("INVALID: receipt must be a JSON object", file=sys.stderr)
         return 2
 
+    if data.get("schema_version") == 1:
+        print(
+            "FAILED: this receipt was written by buckettrace 0.1.0, which could report VERIFIED although "
+            "a child process or pyarrow had written to a protected bucket. Run the command again with "
+            f"{__version__}.",
+            file=sys.stderr,
+        )
+        return 2
+
     missing = _REQUIRED_RECEIPT_KEYS - set(data.keys())
     if missing:
         print(f"INVALID: receipt missing required fields: {sorted(missing)}", file=sys.stderr)
@@ -790,7 +597,7 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         return 2
 
     sv = data.get("schema_version")
-    if isinstance(sv, bool) or sv != 1:
+    if isinstance(sv, bool) or sv != RECEIPT_SCHEMA_VERSION:
         print(f"INVALID: unsupported receipt schema_version: {sv!r}", file=sys.stderr)
         return 2
 
@@ -811,16 +618,23 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         return 2
 
     # Validate strict scalar and collection types for every security-relevant receipt field
-    for list_field in ("command", "deny_write", "allow_write", "unmonitored_native_modules"):
+    name_lists = (
+        "unmonitored_native_modules",
+        "unmonitored_programs",
+        "acknowledged_untraced",
+        "uncounted_clients",
+    )
+    for list_field in ("command", "deny_write", "allow_write", *name_lists):
         lv = data.get(list_field)
         if not isinstance(lv, list) or not all(isinstance(x, str) for x in lv):
             print(f"INVALID: receipt {list_field!r} must be a list of strings", file=sys.stderr)
             return 2
-    if any(not x.strip() for x in data["unmonitored_native_modules"]):
-        print(
-            "INVALID: receipt 'unmonitored_native_modules' entries must be non-empty strings",
-            file=sys.stderr,
-        )
+    for name_field in name_lists:
+        if any(not x.strip() for x in data[name_field]):
+            print(f"INVALID: receipt {name_field!r} entries must be non-empty strings", file=sys.stderr)
+            return 2
+    if not isinstance(data.get("proxy_upstream"), str):
+        print("INVALID: receipt 'proxy_upstream' must be a string", file=sys.stderr)
         return 2
 
     for int_field in (
@@ -846,7 +660,8 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
 
     mode = data.get("mode")
     instrumented = data.get("instrumented")
-    unmonitored_native = data.get("unmonitored_native_modules")
+    unmonitored_native = data["unmonitored_native_modules"]
+    unmonitored_programs = data["unmonitored_programs"]
     has_guard = bool(data["read_only"] or data["deny_write"] or data["allow_write"])
     verified_flag = data.get("verified_zero_protected_writes")
     protected_succeeded = data.get("protected_write_calls_succeeded")
@@ -856,6 +671,7 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         mode != "enforce"
         or instrumented is not True
         or bool(unmonitored_native)
+        or bool(unmonitored_programs)
         or not has_guard
         or verified_flag is not True
         or protected_succeeded != 0
@@ -866,10 +682,13 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
             if unmonitored_native
             else ""
         )
+        if unmonitored_programs:
+            partial_note += f" RAN OUTSIDE THE GUARD: {', '.join(unmonitored_programs)}."
         print(
             f"FAILED: receipt checksum valid, but enforcement proof not satisfied.{partial_note} "
             f"(mode={mode!r}, instrumented={instrumented!r}, has_guard={has_guard!r}, "
             f"unmonitored_native_modules={unmonitored_native!r}, "
+            f"unmonitored_programs={unmonitored_programs!r}, "
             f"verified_zero_protected_writes={verified_flag!r}, "
             f"protected_write_calls_succeeded={protected_succeeded!r}, "
             f"mutating_calls_would_block={would_block!r})",
@@ -885,6 +704,10 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         f"blocked={blocked_calls:,}, "
         f"protected_writes_succeeded=0)"
     )
+    if data["proxy_upstream"]:
+        print(f"Scope: traffic that native clients and other programs sent to {data['proxy_upstream']}.")
+    if data["acknowledged_untraced"]:
+        print(f"Not checked, accepted by the user: {', '.join(data['acknowledged_untraced'])}.")
     return 0
 
 
@@ -960,7 +783,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--compute-region", default="", help="Compute region for cross-region egress warnings (e.g. us-central1).")
     p_run.add_argument("--bucket-region", action="append", default=[], metavar="URI=REGION", help="Explicit bucket region mapping for egress estimates (repeatable, e.g. gs://prod-lake=europe-west1).")
     p_run.add_argument("--custom-host", action="append", default=[], help="Additional S3/GCS-compatible hostname to trace.")
-    p_run.add_argument("--allow-native-untraced", action="store_true", help="Acknowledge loaded C++/Rust native storage modules (polars, duckdb, pyarrow.fs) without downgrading the receipt.")
+    p_run.add_argument("--allow-native-untraced", action="store_true", help="Acknowledge loaded C++/Rust native storage modules (polars, duckdb) without downgrading the receipt.")
+    p_run.add_argument("--allow-untraced", action="append", default=[], metavar="NAME", help="Accept one native engine or program that buckettrace cannot see into (repeatable, e.g. duckdb, make). The receipt lists it.")
     p_run.add_argument("--proxy-upstream", default="", help="Start local 127.0.0.1 proxy forwarding to this MinIO/LocalStack/GCS emulator URL.")
     p_run.add_argument("--runs-per-month", type=int, default=None, help="Monthly run count for cost projection (default: 30).")
     p_run.add_argument("--workers", type=int, default=None, help="Parallel worker multiplier for cost projection (default: 1).")
@@ -976,7 +800,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-bytes-written", type=int, default=None, help="Fail if bytes written exceeds limit.")
     p_run.add_argument("--fail-on-audit", action="store_true", help="Exit 2 in audit mode if any write would have been blocked.")
     p_run.add_argument("--json-out", default="", help="Write complete trace JSON report to file.")
-    p_run.add_argument("--json-stdout", action="store_true", help="Print JSON report to stdout (terminal summary goes to stderr).")
+    p_run.add_argument("--json-stdout", action="store_true", help="Print JSON report to stdout, after the command's own output.")
     p_run.add_argument("--markdown-out", default="", help="Write GitHub PR Markdown report to file.")
     p_run.add_argument("--html-out", default="", help="Write self-contained interactive HTML report to file.")
     p_run.add_argument("--receipt-out", default="", help="Write SHA-256 Zero-Write Integrity Receipt JSON to file.")
@@ -1024,9 +848,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # A caller may have closed our output, as `>&-` does. Python then has no stream at all.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        code = int(args.func(args))
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        _drop_stdout()
+        return 141  # What a shell reports for a program that lost its reader
 
 
 if __name__ == "__main__":

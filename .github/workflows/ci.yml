@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "release/**"]
   pull_request:
 
 permissions:
@@ -72,7 +72,12 @@ jobs:
           python-version: "3.12"
 
       - name: Install buckettrace with real cloud SDKs
-        run: python -m pip install -e ".[dev]" boto3 google-cloud-storage requests urllib3 httpx aiohttp
+        run: python -m pip install -e ".[dev,sdk-tests]"
 
-      - name: Run full test suite with real cloud SDKs present
-        run: pytest -v -W error
+      - name: Run the documented examples against a local S3 server
+        env:
+          BUCKETTRACE_REQUIRE_REAL_SDKS: "1" # A missing SDK fails the job instead of skipping tests
+        run: pytest -v -W error tests/test_real_sdks.py
+
+      - name: Run the rest of the suite with real cloud SDKs present
+        run: pytest -v -W error --ignore=tests/test_real_sdks.py

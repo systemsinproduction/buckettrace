@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import argparse
 import keyword
+import asyncio
 import shlex
 from pathlib import Path
 from typing import Any
 
-from buckettrace.hooks import GuardSession
+from buckettrace.hooks import GuardSession, install_hooks
 from buckettrace.models import BucketBudgetExceededError, BucketWriteBlockedError, TraceReport
 from buckettrace.policy import (
     BudgetConfig,
@@ -52,6 +53,7 @@ def _build_magic_parser() -> _MagicArgParser:
     p.add_argument("--bucket-region", action="append", default=[])
     p.add_argument("--custom-host", action="append", default=[])
     p.add_argument("--allow-native-untraced", action="store_true")
+    p.add_argument("--allow-untraced", action="append", default=[])
     p.add_argument("--runs-per-month", type=int, default=None)
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--max-list", type=int, default=None)
@@ -94,6 +96,7 @@ def _parse_magic_policy(line: str) -> tuple[PolicyConfig, str, bool]:
         compute_region=args.compute_region or base.compute_region,
         custom_hosts=list(base.custom_hosts) + list(args.custom_host or []),
         allow_native_untraced=bool(base.allow_native_untraced or args.allow_native_untraced),
+        allow_untraced=list(base.allow_untraced) + list(args.allow_untraced or []),
         bucket_regions=bucket_regions,
         runs_per_month=pick(args.runs_per_month, base.runs_per_month),
         workers=pick(args.workers, base.workers),
@@ -194,8 +197,27 @@ class BucketTraceNotebookController:
             f"Unknown %buckettrace action {action!r}; expected 'start', 'status', or 'stop'."
         )
 
+    def _needs_running_loop(self, cell: str) -> bool:
+        """True for a cell with a top-level ``await`` in Jupyter, whose event loop is running already."""
+        if "await" not in cell and "async" not in cell:
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        try:
+            code = self.ipython.transform_cell(cell)
+            return bool(self.ipython.should_run_async(cell, transformed_cell=code))
+        except Exception:
+            return False  # A mistake in the cell, which running it will show
+
     def cell_magic(self, line: str, cell: str) -> TraceReport | None:
         policy, var_name, quiet = _parse_magic_policy(line)
+        if self._needs_running_loop(cell):
+            raise ValueError(
+                "This cell uses `await` outside a function, which %%buckettrace cannot run. "
+                "Put `%buckettrace start` in a cell before it and `%buckettrace stop` in one after it."
+            )
         session = GuardSession(
             policy, command=["%%buckettrace", *shlex.split(line or "")], raise_on_budget=False
         )
@@ -237,6 +259,8 @@ def load_ipython_extension(ipython: Any) -> None:
     if prev is not None and prev.active_session is not None:
         prev.active_session.stop()
         prev.active_session = None
+    # From here on, every storage client a later cell opens is known, even outside a guarded cell
+    install_hooks()
     ctrl = BucketTraceNotebookController(ipython)
     ipython._buckettrace_controller = ctrl
     ipython.register_magic_function(ctrl.line_magic, "line", "buckettrace")

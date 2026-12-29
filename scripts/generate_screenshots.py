@@ -19,7 +19,7 @@ def _build_notebook_demo_report() -> TraceReport:
     """Build an authentic Jupyter notebook report whose flags & <notebook-cell> callers match In [2]."""
     ts = "2026-12-27T09:14:00Z"
     events: list[StorageEvent] = []
-    # Cell line 2: pd.read_parquet("gs://prod-lake/geo_events/dt=2026-12/") -> broad LIST + N+1 HEAD + GET
+    # Cell line 2: pd.read_parquet("gs://prod-lake/geo_events/dt=2026-12/", storage_options={}) -> broad LIST + N+1 HEAD + GET
     for i in range(64):
         events.append(
             StorageEvent(
@@ -198,9 +198,9 @@ def _render_notebook_html(jupyter_card: str) -> str:
     <div class="cell">
       <div class="prompt">In [2]:</div>
       <div class="code"><span class="kw">%%buckettrace</span> --deny-write gs://prod-* --max-list 50 --max-head 500 --runs-per-month 720 --workers 12
-df = pd.read_parquet("gs://prod-lake/geo_events/dt=2026-12/")
+df = pd.read_parquet("gs://prod-lake/geo_events/dt=2026-12/", storage_options={{}})
 <span class="cm"># Guard stops accidental prod write before a single byte leaves the notebook:</span>
-df.to_parquet("gs://prod-warehouse/customers/2026-12/part-000.parquet")</div>
+df.to_parquet("gs://prod-warehouse/customers/2026-12/part-000.parquet", storage_options={{}})</div>
     </div>
     <div class="cell">
       <div class="prompt">Out [2]:</div>

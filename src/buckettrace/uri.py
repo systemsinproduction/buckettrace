@@ -5,9 +5,8 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-# Parses local SDK-generated S3 Delete XML bodies only (no external network DTDs).
-import xml.etree.ElementTree as ET  # nosec B405
-from dataclasses import dataclass
+from collections.abc import Collection
+from dataclasses import dataclass, replace
 from urllib.parse import parse_qs, unquote, urlsplit
 
 PROVIDER_SCHEMES = {
@@ -51,6 +50,7 @@ BOTOCORE_OP_MAP: dict[str, tuple[str, bool]] = {
     "HeadObject": ("HEAD", False),
     "HeadBucket": ("HEAD", False),
     "GetObjectAttributes": ("HEAD", False),
+    "CreateSession": ("HEAD", False),  # S3 Express: fetches temporary credentials for a bucket
     "GetObjectTagging": ("HEAD", False),
     "GetObjectAcl": ("HEAD", False),
     "GetBucketLocation": ("HEAD", False),
@@ -59,6 +59,7 @@ BOTOCORE_OP_MAP: dict[str, tuple[str, bool]] = {
     "GetBucketVersioning": ("HEAD", False),
     "GetObject": ("GET", False),
     "SelectObjectContent": ("GET", False),
+    "WriteGetObjectResponse": ("GET", False),  # Object Lambda: answers the caller, not a bucket
     # Mutating ops
     "PutObject": ("PUT", True),
     "CopyObject": ("COPY", True),
@@ -90,7 +91,7 @@ _AWS_SUFFIX = (
 _AWS_REGION = r"(?:[a-z]{2,6}(?:-[a-z]+)+-\d)"
 
 _S3_VHOST_RE = re.compile(
-    rf"^(?P<bucket>[a-z0-9][a-z0-9.\-]{{1,61}}[a-z0-9])\."
+    rf"^(?P<bucket>[a-z0-9][a-z0-9._\-]{{1,253}}[a-z0-9])\."  # Old buckets may contain "_"
     rf"s3(?:(?:-fips|-accesspoint(?:-fips)?|-object-lambda(?:-fips)?)?(?:[.\-](?:dualstack\.)?(?P<region>{_AWS_REGION}))?)"
     rf"\.{_AWS_SUFFIX}$",
     re.IGNORECASE,
@@ -125,6 +126,12 @@ _S3_ACCEL_RE = re.compile(
     rf"^(?P<bucket>[a-z0-9][a-z0-9.\-]{{1,61}}[a-z0-9])\.s3-accelerate(?:\.dualstack)?\.{_AWS_SUFFIX}$",
     re.IGNORECASE,
 )
+# PrivateLink: bucket.vpce-<id>.s3.<region>.vpce.amazonaws.com/<bucket>/<key>, or <bucket>.bucket.vpce-...
+_S3_VPCE_RE = re.compile(
+    rf"^(?:(?P<bucket>[a-z0-9][a-z0-9.\-]{{1,61}}[a-z0-9])\.)?(?P<kind>bucket|accesspoint)\.vpce-[a-z0-9\-]+\."
+    rf"s3\.(?P<region>{_AWS_REGION})\.vpce\.{_AWS_SUFFIX}$",
+    re.IGNORECASE,
+)
 _AWS_BOTOCORE_HOST_SUFFIXES = (
     ".amazonaws.com",
     ".amazonaws.com.cn",
@@ -140,7 +147,7 @@ _R2_HOST_RE = re.compile(
     re.IGNORECASE,
 )
 _GCS_VHOST_RE = re.compile(
-    r"^(?P<bucket>[a-z0-9][a-z0-9._\-]{1,220}[a-z0-9])\.storage\.googleapis\.com$",
+    r"^(?P<bucket>[a-z0-9][a-z0-9._\-]{1,220}[a-z0-9])\.(?:storage|commondatastorage)\.googleapis\.com$",
     re.IGNORECASE,
 )
 _GCS_REGIONAL_RE = re.compile(
@@ -153,6 +160,7 @@ _GCS_HOSTS = frozenset(
         "storage.mtls.googleapis.com",
         "www.googleapis.com",
         "storage.cloud.google.com",
+        "commondatastorage.googleapis.com",  # The first name of the service, still answered
     }
 )
 
@@ -179,6 +187,9 @@ class ParsedStorageRequest:
     version_id: str = ""
     target_uris: tuple[str, ...] = ()  # All target URIs (e.g. DeleteObjects multi-key or raw+norm traversal)
     key_unknown: bool = False  # True when bucket is known (or batch) but object key could not be resolved
+    deny_only_uris: tuple[str, ...] = ()  # The same objects under s3://, for R2 and GCS reached over the S3 API
+    whole_tree: bool = False  # True when everything under the key is affected (recursive delete)
+    bucket_hidden: bool = False  # True for access points, whose name says nothing about the bucket
 
     def effective_targets(self) -> tuple[str, ...]:
         if self.target_uris:
@@ -186,35 +197,59 @@ class ParsedStorageRequest:
         return (self.uri,)
 
 
+def _s3_names(provider: str, uris: tuple[str, ...]) -> tuple[str, ...]:
+    """``r2://b/k`` -> ``s3://b/k``: with an S3 client, people write their deny rules as ``s3://``."""
+    if provider not in {"r2", "gcs"}:
+        return ()
+    return tuple(f"s3://{u.split('://', 1)[1]}" for u in uris if "://" in u)
+
+
+def _is_access_point(bucket: str) -> bool:
+    b = bucket.lower()
+    return b.startswith("arn:") or b.endswith(("-s3alias", "--ol-s3"))
+
+
 def _normalize_host(host: str) -> str:
     return (host or "").strip().lower().rstrip(".")
 
 
-def _extract_host_from_header(hdrs: dict[str, str]) -> str:
-    raw = (hdrs.get("host") or "").strip()
-    if not raw:
-        return ""
-    if raw.startswith("["):
-        end = raw.find("]")
-        if end != -1:
-            return _normalize_host(raw[1:end])
-    return _normalize_host(raw.split(":", 1)[0])
+def _host_header(hdrs: dict[str, str]) -> tuple[str, str]:
+    """The name in the ``Host`` header, without and with its port."""
+    raw = (hdrs.get("host") or "").strip().lower()
+    name, port = _split_port(raw)
+    host = _normalize_host(name.strip("[]"))
+    return (host, f"{f'[{host}]' if ':' in host else host}:{port}" if port else host)
 
 
 _ENC_SLASH_SENTINEL = "\x00BT_ENC_SLASH\x00"
 
 
+# ``%2F`` with any number of extra encoding rounds: %2F, %252F, %25252F, ...
+_ANY_ENC_SLASH_RE = re.compile(r"%((?:25)*)(2[fF])")
+
+
 def _decode_preserving_encoded_slash(seg: str) -> str:
-    """Percent-decode a single URL path segment while preserving %2F/%2f inside object segments."""
+    """Percent-decode one URL path segment, but keep an encoded slash as ``%2F``.
+
+    A literal ``%2F`` in the name (sent as ``%252F``) stays ``%252F``, so that the last step,
+    ``_decode_encoded_slashes_only``, can tell the two apart.
+    """
     if "%" not in seg:
         return seg
-    masked = re.sub(r"%2[fF]", _ENC_SLASH_SENTINEL, seg)
-    return unquote(masked).replace(_ENC_SLASH_SENTINEL, "%2F")
+    masked = unquote(re.sub(r"%2[fF]", _ENC_SLASH_SENTINEL, seg))
+    literal = _ANY_ENC_SLASH_RE.sub(r"%25\1\2", masked)
+    return literal.replace(_ENC_SLASH_SENTINEL, "%2F")
 
 
 def _decode_encoded_slashes_only(seg: str) -> str:
-    """Decode ONLY %2F/%2f into '/' on an already percent-decoded GCS object segment."""
-    return re.sub(r"%2[fF]", "/", seg or "")
+    """Undo what ``_decode_preserving_encoded_slash`` kept back on a GCS object segment."""
+    return _ANY_ENC_SLASH_RE.sub(lambda m: f"%{m[1][2:]}{m[2]}" if m[1] else "/", seg or "")
+
+
+def _split_canonical(uri: str) -> tuple[str, str]:
+    """``gs://bucket/key`` -> ``(bucket, key)``. A URL parser would cut the key at ``?`` or ``#``."""
+    bucket, _, key = uri.partition("://")[2].partition("/")
+    return (bucket, key)
 
 
 def _sanitize_gcs_bucket(raw_seg: str) -> tuple[str, bool, list[str]]:
@@ -229,7 +264,7 @@ def _sanitize_gcs_bucket(raw_seg: str) -> tuple[str, bool, list[str]]:
         "/" in seg
         or "\\" in seg
         or ".." in seg
-        or bool(re.search(r"%2[fF]|%5[cC]", seg))
+        or bool(re.search(r"%(?:25)*(?:2[fF]|5[cC])", seg))
     )
     if not has_suspicious:
         return (seg.lower(), False, [])
@@ -237,7 +272,7 @@ def _sanitize_gcs_bucket(raw_seg: str) -> tuple[str, bool, list[str]]:
     # Extract both raw and collapsed candidate buckets for defense-in-depth policy checks
     targets: list[str] = []
     # Decode slashes/backslashes (including doubly-encoded %252f -> %2f -> /) purely to discover all hidden targets
-    unfolded = re.sub(r"%25(?:2[fF]|5[cC])|%2[fF]|%5[cC]", "/", seg.replace("\\", "/"))
+    unfolded = re.sub(r"%(?:25)*(?:2[fF]|5[cC])", "/", seg.replace("\\", "/"))
     raw_parts = [p for p in unfolded.split("/") if p]
     if raw_parts and raw_parts[0] not in {".", ".."}:
         targets.append(f"gs://{raw_parts[0].lower()}/")
@@ -309,65 +344,52 @@ def normalize_key(key: str) -> str:
     return _normalize_decoded_key(unquote(key or ""))
 
 
-def _raw_uncollapsed_uri(
-    provider: str, bucket: str, raw_key: str, *, already_decoded: bool = False
-) -> str:
-    scheme = CANONICAL_SCHEME.get(provider, "s3")
-    b = (bucket if already_decoded else unquote(bucket or "")).strip().lower()
-    raw_dec = raw_key if already_decoded else unquote(raw_key or "")
-    k = re.sub(r"/+", "/", raw_dec.replace("\\", "/").lstrip("/"))
-    if not b:
-        return f"{scheme}://"
-    if not k:
-        return f"{scheme}://{b}/"
-    return f"{scheme}://{b}/{k}"
+def _exact_uri(provider: str, bucket: str, key: str) -> str:
+    """The URI of an object under exactly this name, nothing cleaned up."""
+    return f"{CANONICAL_SCHEME.get(provider, 's3')}://{bucket}/{key}" if bucket else (
+        f"{CANONICAL_SCHEME.get(provider, 's3')}://"
+    )
+
+
+def _has_dot_segments(key: str) -> bool:
+    return any(seg in {".", ".."} for seg in key.replace("\\", "/").split("/"))
 
 
 def _build_traversal_safe_targets(
     provider: str, raw_bucket: str, raw_key: str, *, already_decoded: bool = False
 ) -> tuple[str, str, str, tuple[str, ...]]:
-    """Return ``(bucket, norm_key, canonical_uri, target_uris)`` defending both raw & normalized paths."""
+    """Return ``(bucket, key, uri, target_uris)``.
+
+    An object store takes ``/a``, ``a//b``, and ``a/../b`` as they are, while people and some servers
+    clean such names up. Rules have to agree with both readings, so both are targets.
+    """
     b = (raw_bucket if already_decoded else unquote(raw_bucket or "")).strip().lower()
-    dec_key = raw_key if already_decoded else unquote(raw_key or "")
-    norm_k = _normalize_decoded_key(dec_key)
-    canonical = build_canonical_uri(provider, b, norm_k, already_decoded=True)
-    targets: list[str] = [canonical]
-    raw_dec = dec_key.replace("\\", "/")
-    if ".." in raw_dec.split("/"):
-        raw_uri = _raw_uncollapsed_uri(provider, b, dec_key, already_decoded=True)
-        if raw_uri != canonical:
-            targets.append(raw_uri)
-    return (b, norm_k, canonical, tuple(targets))
+    exact_key = raw_key if already_decoded else unquote(raw_key or "")
+    clean_key = _normalize_decoded_key(exact_key)
+    exact, clean = _exact_uri(provider, b, exact_key), _exact_uri(provider, b, clean_key)
+    if _has_dot_segments(exact_key):
+        return (b, clean_key, clean, (clean, exact))
+    return (b, exact_key, exact, (exact,) if exact == clean else (exact, clean))
 
 
 def _split_path_style(raw_path: str) -> tuple[str, str, list[tuple[str, str]]]:
-    """Decode & normalize a path-style URL path ONCE BEFORE extracting ``(bucket, key)``.
+    """Decode a path-style URL path ONCE and split it into ``(bucket, key)``.
 
-    Also returns any raw-before-collapse ``(raw_bucket, raw_key)`` pair when ``..``
-    was present so defense-in-depth policy checks evaluate BOTH raw and normalized targets.
+    With ``..`` in it, a server may read another bucket out of the path than the one it starts with.
+    The third value then holds the names as they were written.
     """
-    decoded = unquote(raw_path or "/").replace("\\", "/")
-    trailing_slash = decoded.endswith("/") and decoded.strip("/") != ""
-    collapsed = posixpath.normpath("/" + decoded.lstrip("/"))
-    if collapsed == "/":
-        norm_bucket, norm_key = "", ""
-    else:
-        stripped = collapsed.lstrip("/")
-        if trailing_slash and not stripped.endswith("/"):
-            stripped += "/"
-        parts = stripped.split("/", 1)
-        norm_bucket = parts[0] if parts else ""
-        norm_key = parts[1] if len(parts) > 1 else ""
-
-    extras: list[tuple[str, str]] = []
-    segs = [s for s in decoded.split("/") if s]
-    if ".." in segs:
-        raw_parts = decoded.lstrip("/").split("/", 1)
-        rb = raw_parts[0] if raw_parts else ""
-        rk = raw_parts[1] if len(raw_parts) > 1 else ""
-        if rb and rb not in {".", ".."}:
-            extras.append((rb, rk))
-    return (norm_bucket, norm_key, extras)
+    plain = unquote(raw_path or "/").lstrip("/")
+    if "\\" in plain.partition("/")[0]:
+        plain = plain.replace("\\", "/")
+    bucket, _, key = plain.partition("/")
+    if not _has_dot_segments(plain):
+        return (bucket, key, [])
+    slashes = plain.replace("\\", "/")
+    collapsed = posixpath.normpath("/" + slashes).lstrip("/")
+    if slashes.endswith("/") and collapsed:
+        collapsed += "/"
+    clean_bucket, _, clean_key = collapsed.partition("/")
+    return (clean_bucket, clean_key, [(bucket, key)] if bucket not in {"", ".", ".."} else [])
 
 
 def build_canonical_uri(
@@ -456,6 +478,9 @@ def _body_to_bytes(body: object) -> bytes | None:
 
 def _extract_s3_delete_xml_keys(body: object) -> list[str] | None:
     """Extract all <Key> elements from an S3 POST /?delete XML body."""
+    # Parses local SDK-generated S3 Delete XML bodies only (no external network DTDs).
+    import xml.etree.ElementTree as ET  # nosec B405
+
     raw = _body_to_bytes(body)
     if not raw:
         return None
@@ -608,7 +633,11 @@ def classify_botocore_operation(
     endpoint_url: str = "",
     region: str = "",
 ) -> ParsedStorageRequest:
-    """Convert a botocore S3 API call into a canonical ParsedStorageRequest."""
+    """Convert a botocore S3 API call into a canonical ParsedStorageRequest.
+
+    The parameters are the real names. A key such as ``ts=00%3A00`` (Spark and Hive partitions)
+    contains a percent sign, so nothing here may be decoded.
+    """
     params = api_params or {}
     provider = "s3"
     if endpoint_url:
@@ -636,7 +665,9 @@ def classify_botocore_operation(
             if keys:
                 raw_key = keys[0]
                 for k in keys:
-                    _, _, _, tlist = _build_traversal_safe_targets(provider, raw_bucket, k)
+                    _, _, _, tlist = _build_traversal_safe_targets(
+                        provider, raw_bucket, k, already_decoded=True
+                    )
                     for u in tlist:
                         if u not in extra_targets:
                             extra_targets.append(u)
@@ -646,6 +677,15 @@ def classify_botocore_operation(
             key_unknown = True
 
     op, is_mutating = BOTOCORE_OP_MAP.get(operation_name, ("MUTATE_META", True))
+    if operation_name == "RenameObject":
+        # The source disappears, so it counts as written too
+        source = unquote(str(params.get("RenameSource") or "")).lstrip("/")  # Sent as a header
+        source_key = source.split("/", 1)[1] if source.startswith(f"{raw_bucket}/") else source
+        extra_targets = list(
+            _build_traversal_safe_targets(provider, raw_bucket, source_key, already_decoded=True)[3]
+        )
+    # Lifecycle rules, policies, or deleting the bucket reach every object in it
+    whole_tree = is_mutating and not raw_key and not key_unknown and operation_name != "CreateBucket"
     if operation_name == "GetObject" and params.get("Range"):
         op = "GET_RANGE"
     if operation_name not in BOTOCORE_OP_MAP:
@@ -656,8 +696,11 @@ def classify_botocore_operation(
         else:
             op = "MUTATE_META"
             is_mutating = True
+            whole_tree = not raw_key and not key_unknown
 
-    bucket, norm_key, uri, base_targets = _build_traversal_safe_targets(provider, raw_bucket, raw_key)
+    bucket, norm_key, uri, base_targets = _build_traversal_safe_targets(
+        provider, raw_bucket, raw_key, already_decoded=True
+    )
     all_targets = list(base_targets)
     for u in extra_targets:
         if u not in all_targets:
@@ -680,6 +723,54 @@ def classify_botocore_operation(
         version_id=version_id,
         target_uris=tuple(all_targets),
         key_unknown=key_unknown,
+        deny_only_uris=_s3_names(provider, tuple(all_targets)),
+        bucket_hidden=_is_access_point(bucket),
+        whole_tree=whole_tree,
+    )
+
+
+_ACCESS_POINT_ARN_RE = re.compile(
+    r"arn:[^:]*:s3(?:-object-lambda|-outposts)?:[^:]*:(?P<account>\d*):"
+    r"(?:outpost[/:](?P<outpost>[^/:]+)[/:])?accesspoint[/:](?P<name>[^/:]+)"
+)
+
+
+def access_point_name(bucket: str) -> str:
+    """What an SDK writes into the host name for the access point with the ARN ``bucket``, or ``""``."""
+    found = _ACCESS_POINT_ARN_RE.fullmatch(bucket)
+    if found is None:
+        return ""
+    if found["name"].endswith(".mrap"):
+        return found["name"].removesuffix(".mrap").lower()
+    return f"{found['name']}-{found['account']}{'.' if found['outpost'] else ''}{found['outpost'] or ''}".lower()
+
+
+def describe_native_write(
+    provider: str, operation: str, bucket: str, key: str, *, endpoint: str = "", tree: bool = False
+) -> ParsedStorageRequest:
+    """Describe a write that a native client is about to make, from its bucket and key.
+
+    ``tree`` marks deletes that remove everything under ``key``, whatever the objects are called.
+    """
+    names = {"PUT": "PutObject", "COPY": "CopyObject", "DELETE": "DeleteObject"}
+    if provider == "s3":
+        url = endpoint if "://" in endpoint or not endpoint else f"https://{endpoint}"
+        parsed = classify_botocore_operation(
+            names[operation], {"Bucket": bucket, "Key": key}, endpoint_url=url
+        )
+        return replace(parsed, raw_operation=f"pyarrow {operation}", whole_tree=tree)
+    b, norm_key, uri, targets = _build_traversal_safe_targets(provider, bucket, key, already_decoded=True)
+    return ParsedStorageRequest(
+        provider=provider,
+        bucket=b,
+        key=norm_key,
+        uri=uri,
+        prefix=compute_prefix(provider, b, norm_key, already_decoded=True),
+        operation=operation,
+        raw_operation=f"pyarrow {operation}",
+        is_mutating=True,
+        target_uris=targets,
+        whole_tree=tree,
     )
 
 
@@ -724,32 +815,31 @@ def parse_http_storage_request(
     custom_hosts: set[str] | None = None,
     body: object = None,
     resumable_uris: dict[str, str] | None = None,
+    buckets: Collection[str] = (),
 ) -> ParsedStorageRequest | None:
     """Parse an HTTP(S) request targeting S3, GCS, R2, or a custom S3/GCS endpoint.
 
-    Returns ``None`` if neither URL host nor Host header targets an object-storage endpoint.
+    ``buckets`` are the names an SDK was given for this request, if one sends it. Returns ``None`` if
+    neither URL host nor Host header targets an object-storage endpoint.
     """
     parsed = urlsplit(url)
     url_host = _normalize_host(parsed.hostname or "")
     hdrs = {k.lower(): str(v) for k, v in (headers or {}).items()}
-    hdr_host = _extract_host_from_header(hdrs)
+    hdr_host, hdr_netloc = _host_header(hdrs)
     netloc = parsed.netloc.lower()
     qs = parse_qs(parsed.query, keep_blank_values=True)
     m = method.upper()
     path = parsed.path or "/"
 
-    # Try URL hostname first; if unrecognized (e.g. direct IP connection with Host header), try Host header.
-    candidates: list[tuple[str, str]] = []
-    if url_host:
-        candidates.append((url_host, netloc))
+    # A server goes by the Host header, and the connection by the address. They differ when somebody
+    # connects to an address of the server itself, so the rules have to agree with both.
+    candidates = [(url_host, netloc)] if url_host else []
     if hdr_host and hdr_host != url_host:
-        candidates.append((hdr_host, hdr_host))
-
+        candidates.append((hdr_host, hdr_netloc))
     norm_custom = {h.strip().lower().rstrip(".") for h in (custom_hosts or set()) if h.strip()}
+    default_port = "443" if parsed.scheme.lower() == "https" else "80"
 
-    # Pass 1: Match authoritative cloud endpoints (GCS, R2, S3) across URL host AND Host header
-    # BEFORE falling back to custom_hosts, so direct-IP + spoofed cloud Host header is always caught.
-    for host, _ in candidates:
+    def in_the_cloud(host: str) -> ParsedStorageRequest | None:
         # 1. Google Cloud Storage (JSON, Upload, Download, Batch, XML, Regional, mTLS)
         if host in _GCS_HOSTS or _GCS_VHOST_RE.match(host) or _GCS_REGIONAL_RE.match(host):
             res = _parse_gcs_http(
@@ -764,7 +854,7 @@ def parse_http_storage_request(
             bucket = r2_match.group("bucket") or ""
             if bucket:
                 return _classify_s3_rest(
-                    "r2", bucket, path.lstrip("/"), m, qs, hdrs, region="auto", body=body
+                    "r2", bucket, path.removeprefix("/"), m, qs, hdrs, region="auto", body=body
                 )
             nb, nk, extras = _split_path_style(path)
             return _classify_s3_rest(
@@ -781,48 +871,80 @@ def parse_http_storage_request(
             )
 
         # 3. AWS S3 virtual-hosted-style, Outposts, MRAP, Express One Zone, Accelerate, Control
+        vpce = _S3_VPCE_RE.match(host)
+        if vpce and vpce.group("bucket"):
+            return _classify_s3_rest(
+                "s3",
+                vpce.group("bucket"),
+                path.removeprefix("/"),
+                m,
+                qs,
+                hdrs,
+                region=vpce.group("region"),
+                body=body,
+                bucket_hidden=vpce.group("kind").lower() == "accesspoint",
+            )
+        if vpce:
+            nb, nk, extras = _split_path_style(path)
+            return _classify_s3_rest(
+                "s3",
+                nb,
+                nk,
+                m,
+                qs,
+                hdrs,
+                region=vpce.group("region"),
+                body=body,
+                extra_raw_pairs=extras,
+                already_decoded=True,
+            )
         v_match = _S3_VHOST_RE.match(host)
+        if v_match and ".s3-object-lambda" in host and (m, path) == ("POST", "/WriteGetObjectResponse"):
+            return classify_botocore_operation("WriteGetObjectResponse", region=v_match.group("region") or "")
         if v_match:
             return _classify_s3_rest(
                 "s3",
                 v_match.group("bucket"),
-                path.lstrip("/"),
+                path.removeprefix("/"),
                 m,
                 qs,
                 hdrs,
                 region=v_match.group("region") or "",
                 body=body,
+                bucket_hidden=".s3-accesspoint" in host or ".s3-object-lambda" in host,
             )
         out_match = _S3_OUTPOSTS_RE.match(host)
         if out_match:
             return _classify_s3_rest(
                 "s3",
                 out_match.group("bucket"),
-                path.lstrip("/"),
+                path.removeprefix("/"),
                 m,
                 qs,
                 hdrs,
                 region=out_match.group("region") or "",
                 body=body,
+                bucket_hidden=True,
             )
         mrap_match = _S3_MRAP_RE.match(host)
         if mrap_match:
             return _classify_s3_rest(
                 "s3",
                 mrap_match.group("bucket"),
-                path.lstrip("/"),
+                path.removeprefix("/"),
                 m,
                 qs,
                 hdrs,
                 region="global",
                 body=body,
+                bucket_hidden=True,
             )
         ex_match = _S3_EXPRESS_RE.match(host)
         if ex_match:
             return _classify_s3_rest(
                 "s3",
                 ex_match.group("bucket"),
-                path.lstrip("/"),
+                path.removeprefix("/"),
                 m,
                 qs,
                 hdrs,
@@ -832,7 +954,7 @@ def parse_http_storage_request(
         acc_match = _S3_ACCEL_RE.match(host)
         if acc_match:
             return _classify_s3_rest(
-                "s3", acc_match.group("bucket"), path.lstrip("/"), m, qs, hdrs, region="", body=body
+                "s3", acc_match.group("bucket"), path.removeprefix("/"), m, qs, hdrs, region="", body=body
             )
         ctrl_match = _S3_CONTROL_RE.match(host)
         if ctrl_match:
@@ -856,10 +978,34 @@ def parse_http_storage_request(
                 extra_raw_pairs=extras,
                 already_decoded=True,
             )
+        return None
 
-    # Pass 2: Custom S3/GCS endpoint (MinIO, LocalStack, fake-gcs-server, buckettrace proxy)
-    for host, eff_netloc in candidates:
-        if norm_custom and (host in norm_custom or eff_netloc in norm_custom):
+    def on_a_custom_host(host: str, eff_netloc: str) -> ParsedStorageRequest | None:
+        # MinIO, LocalStack, fake-gcs-server, buckettrace proxy
+        port = _split_port(eff_netloc.rpartition("@")[2])[1] or default_port
+        with_port = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        if not norm_custom & {host, f"[{host}]", eff_netloc, with_port}:
+            names = _buckets_in_custom_host(host, port, norm_custom, buckets)
+            if names:
+                others = [
+                    (name, unquote(path.removeprefix("/"))) if name else _split_path_style(path)[:2]
+                    for name in names[1:]
+                ]
+                in_path = names[0] == ""
+                nb, nk, extras = _split_path_style(path) if in_path else (names[0], path.removeprefix("/"), [])
+                return _classify_s3_rest(
+                    "custom",
+                    nb,
+                    nk,
+                    m,
+                    qs,
+                    hdrs,
+                    region="local",
+                    body=body,
+                    extra_raw_pairs=[*extras, *others],
+                    already_decoded=in_path,
+                )
+        else:
             norm_route, _ = _normalize_http_route_path(path)
             is_gcs_route = norm_route == "/storage/v1/b" or norm_route.startswith(
                 (
@@ -888,8 +1034,82 @@ def parse_http_storage_request(
                 extra_raw_pairs=extras,
                 already_decoded=True,
             )
+        return None
 
-    return None
+    # Well-known hosts first, so an address with the Host header of a cloud is always caught
+    found = [one for host, _ in candidates if (one := in_the_cloud(host)) is not None]
+    if not found and norm_custom:
+        found = [one for host, port in candidates if (one := on_a_custom_host(host, port)) is not None]
+    return _agree(found)
+
+
+# Some servers put a service name in front of their domain, as in bucket.s3.us-west-004.example.com
+_SERVICE_NAME_RE = re.compile(r"(?:^|\.)s3(?P<rest>[.-][a-z0-9.-]+)?$")
+_CUSTOM_HOST_RE = re.compile(r"(?:[a-z0-9_](?:[a-z0-9_.-]*[a-z0-9_])?|\[[0-9a-f:.]+\])(?::\d{1,5})?")
+
+
+def normalize_custom_host(host_or_url: str) -> str:
+    """``http://minio.internal:9000/`` -> ``minio.internal:9000``, as people copy it from an endpoint."""
+    text = host_or_url.strip().lower()
+    if "://" in text:
+        text = urlsplit(text).netloc.rpartition("@")[2] + urlsplit(text).path
+    text = text.removesuffix("/").removeprefix("*.")
+    name, colon, port = text.rpartition(":") if re.search(r":\d+$", text) else (text, "", "")
+    text = f"{name.rstrip('.')}{colon}{port}"
+    if _CUSTOM_HOST_RE.fullmatch(text) is None:
+        raise ValueError(
+            f"custom host {host_or_url!r} is not understood. Give the name of the server and, if it has "
+            "one, its port, such as minio.internal or 127.0.0.1:9000"
+        )
+    return text
+
+
+def _agree(found: list[ParsedStorageRequest]) -> ParsedStorageRequest | None:
+    """One request for all readings of it, which touches whatever one of them touches."""
+    if len(found) < 2 or found[0] == found[1]:
+        return found[0] if found else None
+    first, second = found
+    return replace(
+        first,
+        target_uris=tuple(dict.fromkeys((*first.effective_targets(), *second.effective_targets()))),
+        deny_only_uris=tuple(dict.fromkeys((*first.deny_only_uris, *second.deny_only_uris))),
+        is_mutating=first.is_mutating or second.is_mutating,
+        key_unknown=first.key_unknown or second.key_unknown,
+        whole_tree=first.whole_tree or second.whole_tree,
+        bucket_hidden=first.bucket_hidden or second.bucket_hidden,
+    )
+
+
+def _split_port(netloc: str) -> tuple[str, str]:
+    name, colon, port = netloc.rpartition(":")
+    return (name, port) if colon and not port.endswith("]") else (netloc, "")
+
+
+def _buckets_in_custom_host(host: str, port: str, custom_hosts: set[str], buckets: Collection[str]) -> list[str]:
+    """``prod-lake.minio.internal`` -> ``prod-lake`` when ``minio.internal`` is a known storage host.
+
+    ``data.s3.minio.internal`` may mean the bucket ``data.s3`` or, with a service name, the bucket ``data``.
+    Both are returned then, the likely one first, and ``""`` for a bucket that stands in the path.
+    ``buckets`` are the names an SDK was given, which settle it.
+    """
+    for known in sorted(custom_hosts, key=len, reverse=True):
+        known_host, known_port = _split_port(known)
+        if not known_host or not host.endswith(f".{known_host}") or known_port not in {"", port}:
+            continue
+        name = host[: -len(known_host) - 1]
+        found = _SERVICE_NAME_RE.search(name)
+        if found is None:
+            return [name]
+        without_service = name[: found.start()]
+        for given in (name, without_service):
+            if given in buckets:
+                return [given]
+        if buckets and not without_service:
+            return [""]
+        # `s3-prod` looks like a bucket, and `s3` or `s3.dc1` like a service
+        is_label = not (found["rest"] or "").startswith("-") or re.search(r"-\d+$", name)
+        return [without_service, name] if is_label else [name, without_service]
+    return []
 
 
 def _parse_gcs_http(
@@ -910,7 +1130,7 @@ def _parse_gcs_http(
     vhost = _GCS_VHOST_RE.match(host)
     if vhost:
         return _classify_s3_rest(
-            "gcs", vhost.group("bucket"), path.lstrip("/"), method, qs, hdrs, region=region, body=body
+            "gcs", vhost.group("bucket"), path.removeprefix("/"), method, qs, hdrs, region=region, body=body
         )
 
     norm_route, had_dotdot = _normalize_http_route_path(path)
@@ -939,15 +1159,13 @@ def _parse_gcs_http(
                 mut_uris.append(ru)
         is_mut = bool(mut_uris) or any_unknown or not sub_targets
         first_uri = mut_uris[0] if mut_uris else (sub_targets[0][1] if sub_targets else "gs://")
-        sp_first = urlsplit(first_uri) if "://" in first_uri else None
-        bkt = sp_first.netloc if sp_first else ""
-        key = sp_first.path.lstrip("/") if sp_first else ""
+        bkt, key = _split_canonical(first_uri)
         return ParsedStorageRequest(
             provider="gcs",
             bucket=bkt,
-            key=normalize_key(key),
+            key=key,
             uri=first_uri,
-            prefix=compute_prefix("gcs", bkt, key),
+            prefix=compute_prefix("gcs", bkt, key, already_decoded=True),
             operation="MUTATE_META" if is_mut else "GET",
             raw_operation="GCS batch",
             is_mutating=is_mut,
@@ -966,8 +1184,8 @@ def _parse_gcs_http(
             provider="gcs",
             bucket=bkt_name.lower(),
             key="",
-            uri=build_canonical_uri("gcs", bkt_name, ""),
-            prefix=compute_prefix("gcs", bkt_name, ""),
+            uri=build_canonical_uri("gcs", bkt_name, "", already_decoded=True),
+            prefix=compute_prefix("gcs", bkt_name, "", already_decoded=True),
             operation="MUTATE_META" if is_mut else "LIST",
             raw_operation="GCS buckets.insert" if is_mut else "GCS buckets.list",
             is_mutating=is_mut,
@@ -1012,6 +1230,7 @@ def _parse_gcs_http(
                 region=region,
                 target_uris=tuple(targets_bkt),
                 key_unknown=bucket_invalid,
+                whole_tree=is_mut,  # Bucket settings, folder renames, and managed-folder deletes
             )
 
         raw_obj = rest[3:] if rest.startswith("/o/") else ""
@@ -1093,11 +1312,9 @@ def _parse_gcs_http(
         if not obj_key and qs_name:
             obj_key = qs_name
         if not obj_key and upload_id and resumable_uris and upload_id in resumable_uris:
-            cached = resumable_uris[upload_id]
-            p_cached = urlsplit(cached)
-            if p_cached.netloc and not bucket_invalid:
-                bucket = p_cached.netloc
-            obj_key = p_cached.path.lstrip("/")
+            cached_bucket, obj_key = _split_canonical(resumable_uris[upload_id])
+            if cached_bucket and not bucket_invalid:
+                bucket = cached_bucket
         if not obj_key and body_name:
             obj_key = body_name
         if not obj_key and "prefix" in qs and qs["prefix"]:
@@ -1189,7 +1406,7 @@ def _parse_gcs_http(
         )
 
     # Path-style GCS XML API (storage.googleapis.com/<bucket>/<key>)
-    if host in {"storage.googleapis.com", "storage.mtls.googleapis.com", "storage.cloud.google.com"} or reg_match:
+    if host in {"storage.googleapis.com", "storage.mtls.googleapis.com", "storage.cloud.google.com", "commondatastorage.googleapis.com"} or reg_match:
         if norm_route.startswith(("/storage/", "/upload/", "/download/", "/batch/")):
             # Fail closed on unrecognized mutating GCS API paths (e.g. /storage/v1/../...)
             if method not in {"GET", "HEAD", "OPTIONS"}:
@@ -1238,6 +1455,7 @@ def _classify_s3_rest(
     body: object = None,
     extra_raw_pairs: list[tuple[str, str]] | None = None,
     already_decoded: bool = False,
+    bucket_hidden: bool = False,
 ) -> ParsedStorageRequest:
     """Classify S3/R2/GCS-XML REST verbs and query parameters."""
     upload_id = qs.get("uploadId", [""])[0]
@@ -1251,7 +1469,9 @@ def _classify_s3_rest(
     if method == "HEAD":
         op, raw_op, mut = "HEAD", "HeadObject" if key else "HeadBucket", False
     elif method == "GET":
-        if upload_id:
+        if "session" in qs and not key:
+            op, raw_op, mut = "HEAD", "CreateSession", False
+        elif upload_id:
             op, raw_op, mut = "LIST", "ListParts", False
         elif not key and (set(qs.keys()) & _BUCKET_META_QUERY_KEYS):
             op, raw_op, mut = "HEAD", "GetBucketMetadata", False
@@ -1277,6 +1497,8 @@ def _classify_s3_rest(
             op, raw_op, mut = "MPU_INIT", "CreateMultipartUpload", True
         elif upload_id:
             op, raw_op, mut = "MPU_COMPLETE", "CompleteMultipartUpload", True
+        elif "select" in qs and key:
+            op, raw_op, mut = "GET", "SelectObjectContent", False
         elif "delete" in qs:
             op, raw_op, mut = "DELETE", "DeleteObjects", True
             parsed_keys = _extract_s3_delete_xml_keys(body)
@@ -1314,9 +1536,15 @@ def _classify_s3_rest(
     )
     all_targets = list(base_targets)
     for rb, rk in extra_raw_pairs or []:
-        raw_u = _raw_uncollapsed_uri(provider, rb, rk, already_decoded=True)
+        raw_u = _exact_uri(provider, rb.strip().lower(), rk)
         if raw_u not in all_targets:
             all_targets.append(raw_u)
+    rename_source = hdrs.get("x-amz-rename-source", "")
+    if "renameObject" in qs and rename_source:
+        extra_keys.append(unquote(rename_source).lstrip("/").removeprefix(f"{bkt_norm}/"))
+    # PUT on a bucket without any sub-resource creates it; everything else reaches all its objects
+    creates_bucket = method == "PUT" and not qs
+    whole_tree = mut and not effective_key and not key_unknown and not creates_bucket
     for ek in extra_keys:
         _, _, _, dt = _build_traversal_safe_targets(provider, bkt_norm, ek, already_decoded=True)
         for u in dt:
@@ -1339,4 +1567,7 @@ def _classify_s3_rest(
         version_id=version_id,
         target_uris=tuple(all_targets),
         key_unknown=key_unknown,
+        deny_only_uris=_s3_names(provider, tuple(all_targets)) if provider == "r2" else (),
+        bucket_hidden=bucket_hidden or (provider == "s3" and _is_access_point(bkt_norm)),
+        whole_tree=whole_tree,
     )

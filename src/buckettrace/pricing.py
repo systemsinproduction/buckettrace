@@ -8,7 +8,23 @@ import re
 from buckettrace.models import CostBreakdown, StorageEvent
 from buckettrace.uri import CANONICAL_SCHEME
 
+# AWS bills most region pairs at $0.02/GB. Nearby pairs can cost less; Asia Pacific, South America,
+# the Middle East, and Africa cost more, so set [pricing.s3] egress_per_gb for those.
 _INTRA_CLOUD_EGRESS_PER_GB = 0.02
+# https://cloud.google.com/storage/pricing, "Data transfer within Google Cloud", USD per GiB, 2026-12-29.
+# Rows: bucket area, columns: compute area. The page has no price inside Indonesia and inside Africa
+# (one region each); those two cells repeat the lowest price of their row.
+_GCP_AREAS = ("north america", "europe", "asia", "indonesia", "oceania", "middle east", "latin america", "africa")
+_GCP_TRANSFER_PER_GIB = (
+    (0.02, 0.05, 0.08, 0.10, 0.10, 0.11, 0.14, 0.11),
+    (0.05, 0.02, 0.08, 0.10, 0.10, 0.11, 0.14, 0.11),
+    (0.08, 0.08, 0.08, 0.10, 0.10, 0.11, 0.14, 0.11),
+    (0.10, 0.10, 0.10, 0.08, 0.08, 0.11, 0.14, 0.14),
+    (0.10, 0.10, 0.10, 0.08, 0.08, 0.11, 0.14, 0.14),
+    (0.11, 0.11, 0.11, 0.11, 0.11, 0.08, 0.14, 0.11),
+    (0.14, 0.14, 0.14, 0.14, 0.14, 0.14, 0.14, 0.14),
+    (0.11, 0.11, 0.11, 0.14, 0.14, 0.11, 0.14, 0.11),
+)
 _AWS_REGION_RE = re.compile(
     r"^(?:us|eu|ap|sa|ca|me|af|il|mx|cn|eusc)-(?:gov-|iso[a-z]*-|de-)?(?:north|south|east|west|central|northeast|northwest|southeast|southwest)-\d$"
 )
@@ -26,13 +42,36 @@ def _infer_region_cloud(region: str) -> str:
     return ""
 
 
+def _gcp_area(region: str) -> int:
+    r = region.strip().lower()
+    if r == "asia-southeast2":  # Jakarta has its own row in the price list
+        return _GCP_AREAS.index("indonesia")
+    for prefixes, area in (
+        (("us", "northamerica", "nam"), "north america"),
+        (("eu",), "europe"),
+        (("asia",), "asia"),
+        (("australia",), "oceania"),
+        (("me-",), "middle east"),
+        (("southamerica",), "latin america"),
+        (("africa",), "africa"),
+    ):
+        if r.startswith(prefixes):
+            return _GCP_AREAS.index(area)
+    return 0
+
+
+def _gcp_transfer_rate(source: str, destination: str) -> float:
+    return _GCP_TRANSFER_PER_GIB[_gcp_area(source)][_gcp_area(destination)]
+
+
 @dataclass(frozen=True)
 class ProviderRateCard:
     """Published standard-tier request and cross-cloud / internet egress pricing (USD).
 
     Note: ``egress_per_gb`` models cross-cloud / internet egress (S3: $0.09/GB decimal,
-    GCS: $0.08/GiB). Intra-cloud cross-region transfers automatically use $0.02/GB (S3)
-    or $0.02/GiB (GCS) unless ``egress_per_gb`` is explicitly overridden in ``[pricing.<provider>]``.
+    GCS: $0.12/GiB, both the first volume tier). Transfers between regions of one cloud use $0.02/GB
+    (S3) or Google's published area-to-area price (GCS) unless ``egress_per_gb`` is explicitly
+    overridden in ``[pricing.<provider>]``.
     """
 
     class_a_per_1k: float  # LIST, PUT, COPY, POST, MPU_INIT/UPLOAD/COMPLETE, GCS patch/compose
@@ -42,7 +81,7 @@ class ProviderRateCard:
 
 DEFAULT_RATE_CARDS: dict[str, ProviderRateCard] = {
     "s3": ProviderRateCard(class_a_per_1k=0.005, class_b_per_1k=0.0004, egress_per_gb=0.09),
-    "gcs": ProviderRateCard(class_a_per_1k=0.005, class_b_per_1k=0.0004, egress_per_gb=0.08),
+    "gcs": ProviderRateCard(class_a_per_1k=0.005, class_b_per_1k=0.0004, egress_per_gb=0.12),
     "r2": ProviderRateCard(class_a_per_1k=0.0045, class_b_per_1k=0.00036, egress_per_gb=0.0),
     "custom": ProviderRateCard(class_a_per_1k=0.005, class_b_per_1k=0.0004, egress_per_gb=0.0),
 }
@@ -106,7 +145,12 @@ def event_egress_cost(
         rate = card.egress_per_gb
     else:
         compute_cloud = _infer_region_cloud(compute_region)
-        rate = _INTRA_CLOUD_EGRESS_PER_GB if (compute_cloud and compute_cloud == event.provider) else card.egress_per_gb
+        if not compute_cloud or compute_cloud != event.provider:
+            rate = card.egress_per_gb
+        elif event.provider == "gcs":
+            rate = _gcp_transfer_rate(event.region, compute_region)
+        else:
+            rate = _INTRA_CLOUD_EGRESS_PER_GB
     # AWS S3 bills egress per decimal GB (1e9 bytes); GCS bills per binary GiB (1024^3 bytes).
     divisor = 1_000_000_000.0 if event.provider == "s3" else float(1024**3)
     return (event.bytes_read / divisor) * rate

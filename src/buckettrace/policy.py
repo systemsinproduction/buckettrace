@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import math
 import re
-import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from buckettrace.models import BudgetViolation
-from buckettrace.uri import normalize_pattern
+from buckettrace.uri import normalize_custom_host, normalize_pattern
 
 VALID_MODES = frozenset({"enforce", "audit"})
 ALLOWED_ROOT_KEYS = frozenset(
@@ -25,6 +24,7 @@ ALLOWED_GUARD_KEYS = frozenset(
         "compute_region",
         "custom_hosts",
         "allow_native_untraced",
+        "allow_untraced",
     }
 )
 ALLOWED_BUCKET_REGION_SCHEMES = frozenset({"s3", "gs", "r2", "custom"})
@@ -198,6 +198,8 @@ class PolicyConfig:
     compute_region: str = ""
     custom_hosts: list[str] = field(default_factory=list)
     allow_native_untraced: bool = False
+    # Programs and native engines the user vouches for, e.g. ["duckdb", "make"]
+    allow_untraced: list[str] = field(default_factory=list)
     bucket_regions: dict[str, str] = field(default_factory=dict)
     runs_per_month: int = 30
     workers: int = 1
@@ -209,8 +211,10 @@ class PolicyConfig:
             raise ValueError(f"Invalid mode {self.mode!r}; expected one of {sorted(VALID_MODES)}")
         self.deny_write = [normalize_pattern(p) for p in self.deny_write]
         self.allow_write = [normalize_pattern(p) for p in self.allow_write]
-        self.custom_hosts = [h.strip().lower().rstrip(".") for h in self.custom_hosts if h.strip()]
+        self.custom_hosts = [normalize_custom_host(h) for h in self.custom_hosts if h.strip()]
         _require_bool(self.allow_native_untraced, "allow_native_untraced")
+        _require_str_list(self.allow_untraced, "allow_untraced")
+        self.allow_untraced = [n.strip().lower() for n in self.allow_untraced if n.strip()]
         if not isinstance(self.bucket_regions, dict):
             raise ValueError("bucket_regions must be a mapping of 'scheme://bucket' -> 'region'")
         validated_regions: dict[str, str] = {}
@@ -243,6 +247,7 @@ class PolicyConfig:
             "compute_region": self.compute_region,
             "custom_hosts": list(self.custom_hosts),
             "allow_native_untraced": self.allow_native_untraced,
+            "allow_untraced": list(self.allow_untraced),
             "bucket_regions": dict(self.bucket_regions),
             "runs_per_month": self.runs_per_month,
             "workers": self.workers,
@@ -273,6 +278,7 @@ class PolicyConfig:
             compute_region=str(raw.get("compute_region", "")),
             custom_hosts=list(raw.get("custom_hosts") or []),
             allow_native_untraced=bool(raw.get("allow_native_untraced", False)),
+            allow_untraced=list(raw.get("allow_untraced") or []),
             bucket_regions=dict(raw.get("bucket_regions") or {}),
             runs_per_month=int(raw.get("runs_per_month", 30)),
             workers=int(raw.get("workers", 1)),
@@ -283,6 +289,8 @@ class PolicyConfig:
 
 def load_policy_toml(path: Path) -> PolicyConfig:
     """Strictly load and validate a `.buckettrace.toml` config file (fail-closed)."""
+    import tomllib
+
     with path.open("rb") as fh:
         data = tomllib.load(fh)
     if not isinstance(data, dict):
@@ -394,6 +402,11 @@ def load_policy_toml(path: Path) -> PolicyConfig:
             if "allow_native_untraced" in guard
             else False
         ),
+        allow_untraced=(
+            _require_str_list(guard["allow_untraced"], "guard.allow_untraced")
+            if "allow_untraced" in guard
+            else []
+        ),
         bucket_regions=bucket_regions,
         runs_per_month=(
             _require_int(proj_tbl["runs_per_month"], "projection.runs_per_month", minimum=1)
@@ -411,22 +424,21 @@ def load_policy_toml(path: Path) -> PolicyConfig:
 
 
 def _split_uri_parts(value: str) -> tuple[str, str, str | None]:
-    """Split ``scheme://bucket[/key]`` into ``(scheme, bucket, key_or_None)``."""
-    v = value.lower()
-    if "://" not in v:
+    """Split ``scheme://bucket[/key]`` into ``(scheme, bucket, key_or_None)``; the key keeps its case."""
+    if "://" not in value:
         return ("", "", None)
-    scheme, rest = v.split("://", 1)
+    scheme, rest = value.split("://", 1)
     if "/" in rest:
         bucket, key = rest.split("/", 1)
-        return (scheme, bucket, key)
-    return (scheme, rest, None)
+        return (scheme.lower(), bucket.lower(), key)
+    return (scheme.lower(), rest.lower(), None)
 
 
-def _glob_to_regex(pat: str, *, allow_slash: bool) -> re.Pattern[str]:
+def _glob_to_regex(pat: str, *, allow_slash: bool, ignore_case: bool = False) -> re.Pattern[str]:
     """Compile a simple glob pattern where ``*`` never crosses ``/`` when ``allow_slash=False``."""
     star = ".*" if allow_slash else "[^/]*"
     qmark = "." if allow_slash else "[^/]"
-    parts: list[str] = ["^"]
+    parts: list[str] = []
     for ch in pat:
         if ch == "*":
             parts.append(star)
@@ -434,16 +446,20 @@ def _glob_to_regex(pat: str, *, allow_slash: bool) -> re.Pattern[str]:
             parts.append(qmark)
         else:
             parts.append(re.escape(ch))
-    parts.append("$")
-    return re.compile("".join(parts))
+    # DOTALL: an object key may contain a line break, and `*` has to match that too
+    return re.compile("".join(parts), re.DOTALL | (re.IGNORECASE if ignore_case else 0))
 
 
 def _bucket_matches(bucket: str, bucket_pat: str) -> bool:
-    return bool(_glob_to_regex(bucket_pat, allow_slash=False).match(bucket))
+    return bool(_glob_to_regex(bucket_pat, allow_slash=False).fullmatch(bucket))
 
 
-def _pattern_matches(uri: str, pattern: str) -> bool:
-    """Match a canonical URI against a normalized glob pattern without crossing the bucket boundary."""
+def _pattern_matches(uri: str, pattern: str, *, ignore_case: bool = False) -> bool:
+    """Match a canonical URI against a normalized glob pattern without crossing the bucket boundary.
+
+    Object keys are case-sensitive in S3, GCS, and R2. Deny rules ignore case anyway and allow rules
+    respect it, so a rule written in the wrong case blocks too much instead of too little.
+    """
     u_scheme, u_bucket, u_key = _split_uri_parts(uri)
     p_scheme, p_bucket, p_key = _split_uri_parts(pattern)
     if not u_scheme or u_scheme != p_scheme:
@@ -454,10 +470,11 @@ def _pattern_matches(uri: str, pattern: str) -> bool:
     if p_key is None or p_key == "":
         return True
     eff_key = u_key or ""
-    if _glob_to_regex(p_key, allow_slash=True).match(eff_key):
+    if _glob_to_regex(p_key, allow_slash=True, ignore_case=ignore_case).fullmatch(eff_key):
         return True
-    if p_key.endswith("/") and _glob_to_regex(f"{p_key}*", allow_slash=True).match(eff_key):
-        return True
+    if p_key.endswith("/"):
+        folder = _glob_to_regex(f"{p_key}*", allow_slash=True, ignore_case=ignore_case)
+        return bool(folder.fullmatch(eff_key))
     return False
 
 
@@ -470,6 +487,43 @@ def _pattern_applies_to_bucket(uri: str, pattern: str) -> bool:
     if not u_bucket:
         return True  # Unknown bucket (e.g. unreadable batch request) -> fail closed!
     return _bucket_matches(u_bucket, p_bucket)
+
+
+def _split_tree(uri: str, pattern: str) -> tuple[str, str] | None:
+    """``(folder, key pattern)`` when both name the same bucket, else ``None``."""
+    if not _pattern_applies_to_bucket(uri, pattern):
+        return None
+    _, _, key = _split_uri_parts(uri)
+    _, _, p_key = _split_uri_parts(pattern)
+    folder = f"{key.rstrip('/')}/" if key else ""
+    return (folder, p_key or "*")
+
+
+def _pattern_touches_tree(uri: str, pattern: str) -> bool:
+    """True if any key under the folder ``uri`` could match ``pattern`` (used for deny rules)."""
+    parts = _split_tree(uri, pattern)
+    if parts is None:
+        return False
+    folder, p_key = parts[0].lower(), parts[1].lower()
+    fixed = re.split(r"[*?]", p_key, maxsplit=1)[0]
+    return fixed.startswith(folder) or folder.startswith(fixed)
+
+
+def _pattern_covers_tree(uri: str, pattern: str) -> bool:
+    """True if every key under the folder ``uri`` matches ``pattern`` (used for allow rules)."""
+    parts = _split_tree(uri, pattern)
+    if parts is None or not _split_uri_parts(uri)[1]:
+        return False
+    folder, p_key = parts
+    if p_key.endswith("/"):
+        p_key += "*"
+    if not p_key.endswith("*"):
+        return False
+    if p_key == "*":
+        return True
+    # The part before the last star has to match the folder itself or a folder above it
+    head = _glob_to_regex(p_key[:-1], allow_slash=True)
+    return any(head.fullmatch(folder[:end]) for end in range(len(folder) + 1))
 
 
 @dataclass(frozen=True)
@@ -488,7 +542,9 @@ class PolicyEngine:
     2. Explicit ``deny_write`` match on ANY target URI (or bucket when ``key_unknown=True``) -> DENY.
     3. Non-empty ``allow_write`` -> ALLOW only if EVERY target URI matches at least one allow pattern
        (and fail closed when ``key_unknown=True`` unless an allow rule covers the entire bucket).
-    4. Otherwise -> ALLOW.
+    4. Deny rules exist and the real bucket is hidden behind an access point -> DENY, unless an
+       ``allow_write`` rule names that access point.
+    5. Otherwise -> ALLOW.
     """
 
     def __init__(self, config: PolicyConfig) -> None:
@@ -501,7 +557,11 @@ class PolicyEngine:
         *,
         target_uris: tuple[str, ...] = (),
         key_unknown: bool = False,
+        deny_only_uris: tuple[str, ...] = (),
+        bucket_hidden: bool = False,
+        whole_tree: bool = False,
     ) -> WriteDecision:
+        """``deny_only_uris`` are other names of the same objects, checked against deny rules only."""
         if not is_mutating:
             return WriteDecision(allowed=True)
         if self.config.read_only:
@@ -510,10 +570,14 @@ class PolicyEngine:
         uris = target_uris if target_uris else (canonical_uri,)
 
         # 1. Deny always wins over allow
-        for uri in uris:
+        for uri in (*uris, *deny_only_uris):
             for pat in self.config.deny_write:
-                if _pattern_matches(uri, pat):
+                if _pattern_matches(uri, pat, ignore_case=True):
                     return WriteDecision(allowed=False, matched_rule=f"--deny-write {pat}")
+                if whole_tree and _pattern_touches_tree(uri, pat):
+                    return WriteDecision(
+                        allowed=False, matched_rule=f"--deny-write {pat} (reaches the whole folder or bucket)"
+                    )
                 if key_unknown and _pattern_applies_to_bucket(uri, pat):
                     return WriteDecision(
                         allowed=False,
@@ -533,6 +597,10 @@ class PolicyEngine:
                             if u_bucket:
                                 matched_pat = pat
                                 break
+                    elif whole_tree:
+                        if _pattern_covers_tree(uri, pat):
+                            matched_pat = pat
+                            break
                     elif _pattern_matches(uri, pat):
                         matched_pat = pat
                         break
@@ -544,6 +612,17 @@ class PolicyEngine:
                         matched_rule=f"outside --allow-write ({allowed_list}){suffix}",
                     )
             return WriteDecision(allowed=True, matched_rule=f"--allow-write {self.config.allow_write[0]}")
+
+        # 3. An access point does not reveal its bucket, so deny rules cannot be checked against it
+        if self.config.deny_write and bucket_hidden:
+            _, bucket, _ = _split_uri_parts(uris[0])
+            return WriteDecision(
+                allowed=False,
+                matched_rule=(
+                    f"--deny-write rules cannot be checked for access point {bucket}; "
+                    "name it in --allow-write to permit it"
+                ),
+            )
 
         return WriteDecision(allowed=True)
 
