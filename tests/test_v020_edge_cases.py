@@ -893,7 +893,8 @@ def test_signals_reach_the_command_exactly_once(tmp_path: Path, name: str, targe
 
 def _with_words(words: str) -> list[int]:
     """The processes that `pkill -f words` would find."""
-    listing = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=True).stdout
+    # Without `ww`, Linux cuts the lines off
+    listing = subprocess.run(["ps", "-axwwo", "pid=,command="], capture_output=True, text=True, check=True).stdout
     return [int(line.split(None, 1)[0]) for line in listing.splitlines() if words in line]
 
 
@@ -910,7 +911,9 @@ def test_signals_to_all_processes_with_some_words(tmp_path: Path, name: str, fou
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True,
     )  # fmt: skip
     assert proc.stdout is not None and proc.stdout.readline().strip() == "up"
-    for pid in _with_words(f"{found_by}-{mark}"):
+    found = _with_words(f"{found_by}-{mark}")
+    assert len(found) == (3 if found_by == "job" else 1)  # buckettrace, its helper, and the job, or it alone
+    for pid in found:
         os.kill(pid, getattr(signal, name))
     out, _ = proc.communicate(timeout=30)
     assert out.strip() == ("" if name == "SIGKILL" else f"['{name}']")

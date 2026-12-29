@@ -383,7 +383,7 @@ def test_command_classification(command: list[str], gaps: tuple[str, ...], is_py
     ],
 )
 def test_shell_script_classification(script: str, gaps: tuple[str, ...]) -> None:
-    assert inspect_shell_script(script, env={"PATH": "/nonexistent"}).gaps == gaps
+    assert inspect_shell_script(script, env={"PATH": "/nonexistent"}, windows=False).gaps == gaps
 
 
 @pytest.mark.parametrize(
