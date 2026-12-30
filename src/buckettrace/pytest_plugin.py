@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -429,13 +430,14 @@ def pytest_configure(config: Any) -> None:
 
 def _pytest_is_the_program() -> bool:
     """False when a script, a test, or another tool called ``pytest.main()`` and goes on afterwards."""
-    runs = 0
-    frame = sys._getframe()
-    while frame.f_back is not None:
-        frame = frame.f_back
-        runs += frame.f_code.co_name == "main" and frame.f_globals.get("__name__") == "_pytest.config"
-    if runs > 1:
-        return False  # A test of another pytest session called it
+    own = {"pytest_cmdline_main", "pytest_unconfigure"}  # The hooks that this session is in when it ends
+    for newest in sys._current_frames().values():
+        frame: FrameType | None = newest
+        while frame is not None:
+            name = frame.f_code.co_name
+            if name.startswith("pytest_") and name not in own:
+                return False  # Another pytest session goes on, and its test or conftest called this one
+            frame = frame.f_back
     main = sys.modules.get("__main__")
     spec = getattr(main, "__spec__", None)
     name = os.path.basename(sys.argv[0] if sys.argv else "").lower().removesuffix(".exe")

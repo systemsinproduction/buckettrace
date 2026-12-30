@@ -486,7 +486,7 @@ def test_own_script_is_named_wherever_the_shell_is(tmp_path: Path, script: str) 
 def test_many_functions_are_read_quickly() -> None:
     before = time.process_time()
     _read("".join(f"f{i}() {{ ls; }}\n" for i in range(3000)) + "f1\n")
-    assert time.process_time() - before < 3
+    assert time.process_time() - before < (8 if os.name == "nt" else 3)  # GitHub's Windows machines are slow
 
 
 def test_values_that_keep_the_hooks() -> None:

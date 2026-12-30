@@ -1122,8 +1122,47 @@ def test_r2_pytest_atexit_violation_and_nested_pytest_isolation(tmp_path: Path) 
     # Nested in-process pytest.main() inside an outer pytest run must NOT leak GuardSession
     t_ok = tmp_path / "test_inner.py"
     t_ok.write_text("def test_pass():\n    assert 1 == 1\n", encoding="utf-8")
+    before = list(hooks._RECORDER_STACK)
     rc = pytest.main(["-q", "-p", "no:cacheprovider", str(t_ok), "--buckettrace-read-only"])
     assert rc == 0
+    assert before == hooks._RECORDER_STACK
+
+
+@pytest.mark.parametrize("where", ["a test", "a thread of a test", "a module", "a hook"])
+def test_guard_of_a_pytest_run_inside_another_one_ends_with_it(tmp_path: Path, where: str) -> None:
+    """In a process of its own: in a pytest-xdist worker pytest is never the program, which hides this."""
+    (tmp_path / "test_inner.py").write_text("def test_pass(): pass\n", encoding="utf-8")
+    (tmp_path / "nested.py").write_text(
+        "import pytest\n"
+        "from buckettrace.hooks import _RECORDER_STACK as guards\n"
+        "def run():\n"
+        "    before = len(guards)\n"
+        f"    args = ['-q', '-p', 'no:cacheprovider', '--noconftest', {str(tmp_path / 'test_inner.py')!r}]\n"
+        "    assert pytest.main([*args, '--buckettrace-read-only']) == 0\n"
+        "    print('guards left:', len(guards) - before, flush=True)\n",
+        encoding="utf-8",
+    )
+    called = {
+        "a test": "def test_outer():\n    nested.run()\n",
+        "a thread of a test": "def test_outer():\n"
+        "    thread = threading.Thread(target=nested.run)\n    thread.start()\n    thread.join()\n",
+        "a module": "nested.run()\ndef test_outer(): pass\n",
+        "a hook": "def test_outer(): pass\n",
+    }
+    (tmp_path / "test_outer.py").write_text(f"import nested, threading\n{called[where]}", encoding="utf-8")
+    if where == "a hook":
+        (tmp_path / "conftest.py").write_text(
+            "import nested\ndef pytest_sessionstart(session):\n    nested.run()\n", encoding="utf-8"
+        )
+    res = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-s", "-p", "no:cacheprovider", "test_outer.py"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "guards left: 0" in res.stdout
 
 
 # --- What the first version of these fixes got wrong ------------------------------------------

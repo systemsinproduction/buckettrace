@@ -296,8 +296,10 @@ def _unwrap(cmd: Sequence[str], env: Mapping[str, str] | None, cwd: str | None) 
                 break
             cur = cur[idx:]
             continue
+        if exe not in tools.WRAPPERS:
+            break  # The usual case; looking for the file is what takes time
         found = _find_program(cur[0], _with_path(env, path), cwd)
-        if exe in tools.WRAPPERS and _is_the_real_tool(cur[0], found, cwd, own_path=path is not None):
+        if _is_the_real_tool(cur[0], found, cwd, own_path=path is not None):
             args = cur[1:]
             if any(clears(name) for name in tools.taken_from_environment(exe, args)):
                 return _Unwrapped([], clears=True)
@@ -788,12 +790,12 @@ def inspect_shell_script(
             maybe.extend(found.maybe)
             behind.extend(found.behind)
             is_python = is_python or found.is_python
-            surely_runs = command.certain and state.goes_on and not command.in_background and exists(cmd[0])
+            surely_runs = command.certain and state.goes_on and not command.in_background
             if (reads_profile or _UNKNOWN_VARIABLES in state.env) and found.program:
                 maybe.extend([] if found.maybe else [found.program])
             elif command.in_background and found.program:
                 behind.append((found.program, command.reached and state.goes_on))
-            elif found.is_python and not found.maybe and surely_runs and not found.may_not_run:
+            elif found.is_python and not found.maybe and surely_runs and not found.may_not_run and exists(cmd[0]):
                 if found.direct and not expect:
                     expect = f"{found.expect_label} in a shell"
                     program = found.program
