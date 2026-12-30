@@ -2,7 +2,7 @@
 
 All notable changes to `buckettrace` will be documented in this file.
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-30
 
 **Upgrade if you rely on the write guard or on receipts.** 0.1.0 could let protected writes through and still report `VERIFIED`. Receipts written by 0.1.0 are now rejected by `verify-receipt`.
 
