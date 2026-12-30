@@ -33,11 +33,14 @@ _GCP_REGION_RE = re.compile(
 )
 
 
+_GCP_MULTI_REGIONS = frozenset({"us", "eu", "asia", "nam4", "eur4"})
+
+
 def _infer_region_cloud(region: str) -> str:
     r = (region or "").strip().lower()
     if _AWS_REGION_RE.match(r):
         return "s3"
-    if _GCP_REGION_RE.match(r):
+    if _GCP_REGION_RE.match(r) or r in _GCP_MULTI_REGIONS:
         return "gcs"
     return ""
 
@@ -125,9 +128,21 @@ def event_request_cost(
 
 
 def is_cross_region(compute_region: str, event: StorageEvent) -> bool:
-    if not compute_region or not event.region or event.region in {"auto", "local"}:
+    if not compute_region or not event.region or event.region in {"auto", "local", "global"}:
         return False
-    return compute_region.strip().lower() != event.region.strip().lower()
+    comp = compute_region.strip().lower()
+    ev_reg = event.region.strip().lower()
+    if comp == ev_reg:
+        return False
+    # GCS multi-region buckets (us / eu / asia) are co-located (free) only with US / Europe / Asia regions
+    if event.provider == "gcs" and _infer_region_cloud(comp) == "gcs":
+        if (
+            (ev_reg == "us" and comp.startswith("us-"))
+            or (ev_reg == "eu" and comp.startswith("europe-"))
+            or (ev_reg == "asia" and comp.startswith("asia-"))
+        ):
+            return False
+    return True
 
 
 def event_egress_cost(

@@ -12,19 +12,29 @@ from typing import Any
 from buckettrace.models import StorageEvent, TraceReport
 
 
-def _console_safe(text: str) -> str:
-    """Gracefully downgrade box/bullet punctuation on non-UTF-8 consoles (e.g. cp1252/ASCII)."""
-    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+def _sanitize_text(text: str) -> str:
+    """Replace lone UTF-16 surrogates (e.g. from POSIX surrogateescape argv) so UTF-8 encode never crashes."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _console_safe(text: str, stream: Any = None) -> str:
+    """Gracefully downgrade punctuation and unencodable characters on non-UTF-8 consoles (e.g. cp1252/ASCII)."""
+    clean = _sanitize_text(text)
+    enc = getattr(stream or sys.stdout, "encoding", None) or "utf-8"
     try:
-        text.encode(enc)
-        return text
+        clean.encode(enc)
+        return clean
     except (UnicodeEncodeError, LookupError):
-        return (
-            text.replace("—", "-")
+        downgraded = (
+            clean.replace("—", "-")
             .replace("·", "|")
             .replace("→", "->")
             .replace("×", "x")
         )
+        try:
+            return downgraded.encode(enc, errors="backslashreplace").decode(enc)
+        except LookupError:
+            return downgraded.encode("ascii", errors="backslashreplace").decode("ascii")
 
 
 def _has_write_guard(receipt: Any) -> bool:
@@ -181,7 +191,7 @@ def _md_text(text: str) -> str:
     )
 
 
-def render_terminal_summary(report: TraceReport) -> str:
+def render_terminal_summary(report: TraceReport, *, stream: Any = None) -> str:
     """Render a crisp, scannable plain-text terminal summary."""
     lines: list[str] = []
     cmd_str = " ".join(report.command) if report.command else "(python)"
@@ -294,7 +304,7 @@ def render_terminal_summary(report: TraceReport) -> str:
     _, receipt_status, _ = _receipt_status_info(r)
     lines.append("")
     lines.append(f"Zero-Write Receipt: {receipt_status} · sha256:{r.sha256[:16]}...")
-    return _console_safe("\n".join(lines))
+    return _console_safe("\n".join(lines), stream=stream)
 
 
 def render_markdown_report(report: TraceReport) -> str:
@@ -530,6 +540,13 @@ def render_jupyter_html(report: TraceReport) -> str:
         f"<strong style='color:#7c5900;'>Partial Coverage:</strong> {note}</div>"
         for note in coverage_notes(report, name=lambda n: f"<code>{html.escape(n)}</code>")
     )
+    if report.acknowledged_untraced:
+        ack_items = ", ".join(f"<code>{html.escape(n)}</code>" for n in report.acknowledged_untraced)
+        native_html += (
+            "<div style='margin-top:8px;padding:6px 10px;background:#f2f0e5;"
+            "border-left:3px solid #62615c;border-radius:0 4px 4px 0;font-size:12px;color:#403e3c;'>"
+            f"Accepted without a check: {ack_items}.</div>"
+        )
 
     short_badge, _, badge_cls = _receipt_status_info(r)
     color_map = {"good": "#4f6a08", "neutral": "#62615c", "warn": "#7c5900", "blocked": "#af3029"}
@@ -1154,7 +1171,7 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
     const programs = Array.isArray(r.unmonitored_programs) ? r.unmonitored_programs : [];
     const uncounted = Array.isArray(r.uncounted_clients) ? r.uncounted_clients : [];
     const accepted = Array.isArray(r.acknowledged_untraced) ? r.acknowledged_untraced : [];
-    const sawEverything = isInstrumented && nativeMods.length === 0 && programs.length === 0;
+    const sawEverything = isInstrumented && nativeMods.length === 0 && programs.length === 0 && uncounted.length === 0;
 
     const heroBadges = document.getElementById("hero-badges");
     const isFail = ["BLOCKED", "BUDGET_EXCEEDED", "AUDIT_VIOLATION"].includes(data.status);
@@ -1236,7 +1253,14 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
       verdictParts.push("Warning: no instrumented Python process flushed trace events (or a child exited without flushing); zero-write enforcement could not be verified.");
     }}
     if (programs.length > 0) {{
-      verdictParts.push("Ran outside the guard: " + programs.join(", ") + ". Its storage calls are not checked or counted.");
+      const pCallers = (data.program_callers && typeof data.program_callers === "object") ? data.program_callers : {{}};
+      const pLabels = programs.map(p => {{
+        const w = pCallers[p];
+        if (w && w !== "the command itself") return p + " (started at " + w + ")";
+        if (w) return p + " (" + w + ")";
+        return p;
+      }});
+      verdictParts.push("Ran outside the guard: " + pLabels.join(", ") + ". Its storage calls are not checked or counted.");
     }}
     if (uncounted.length > 0) {{
       verdictParts.push("Requests not counted: " + uncounted.join(", ") + ". Its writes are checked, but call counts and costs are too low.");
@@ -1472,6 +1496,7 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
         }}
         const writeFailed = Boolean(e.is_mutating && (e.error || (e.status_code !== null && e.status_code !== undefined && e.status_code >= 400)));
         const b = e.blocked ? e.bytes_prevented : (writeFailed ? 0 : (e.bytes_written || e.bytes_read || 0));
+        const bStr = (e.hook_source === "pyarrow" && !b) ? "size unknown" : fmtBytes(b);
         const loc = e.caller_file ? (e.caller_file + ":" + e.caller_line + (e.caller_func ? " (" + e.caller_func + ")" : "")) : "<unknown>";
 
         const tr = el("tr");
@@ -1482,7 +1507,7 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
         if (e.error) stPill.title = e.error;
         stTd.appendChild(stPill);
         tr.appendChild(stTd);
-        tr.appendChild(el("td", "num", fmtBytes(b)));
+        tr.appendChild(el("td", "num", bStr));
         tr.appendChild(el("td", "mono", loc));
         tr.appendChild(el("td", "mono", e.hook_source || ""));
         tbody.appendChild(tr);
@@ -1490,7 +1515,7 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
         const card = el("div", "ecard" + (e.blocked ? " blocked" : ""));
         const top = el("div", "fbox-top");
         top.appendChild(el("span", "pill " + pillCls, e.operation + " · " + st));
-        top.appendChild(el("span", "mono", fmtBytes(b)));
+        top.appendChild(el("span", "mono", bStr));
         card.appendChild(top);
         card.appendChild(el("div", "mono", e.uri));
         card.appendChild(el("div", "fbox-meta", loc + (e.hook_source ? " · " + e.hook_source : "")));

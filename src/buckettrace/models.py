@@ -36,9 +36,21 @@ NATIVE_STORAGE_MODULES: tuple[str, ...] = (
 )
 
 
+# The parts of pyarrow below ``pyarrow.fs``, where the hooks are
+PYARROW_INTERNALS = ("pyarrow._azurefs", "pyarrow._fs", "pyarrow._gcsfs", "pyarrow._hdfs", "pyarrow._s3fs")
+
+
 def detect_native_storage_modules() -> list[str]:
     """Return sorted list of loaded C++/Rust storage engines that bypass Python HTTP hooks."""
-    return sorted(mod for mod in NATIVE_STORAGE_MODULES if mod in sys.modules)
+    unhooked = PYARROW_INTERNALS if "pyarrow.fs" not in sys.modules else ()
+    return sorted(mod for mod in (*NATIVE_STORAGE_MODULES, *unhooked) if mod in sys.modules)
+
+
+def is_native_client(label: str) -> bool:
+    """Tell the label of a native engine or of an unsupported library from the name of a program."""
+    name, _, note = label.strip().lower().partition(" (")
+    known = {*(mod.lower() for mod in NATIVE_STORAGE_MODULES), "awscrt", "awscrt.s3", "grpc", "grpc.aio"}
+    return name in known or name.partition(".")[0] == "pyarrow" or note.startswith("version not supported:")
 
 
 class BucketTraceError(Exception):
@@ -109,7 +121,7 @@ def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> N
     try:
         if mode is not None:
             os.chmod(tmp_path, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
@@ -384,6 +396,7 @@ class TraceReport:
     receipt: ZeroWriteReceipt
     events: list[StorageEvent]
     instrumented: bool = True
+    damaged: bool = False
     unmonitored_native_modules: list[str] = field(default_factory=list)
     unmonitored_programs: list[str] = field(default_factory=list)
     acknowledged_untraced: list[str] = field(default_factory=list)
@@ -405,13 +418,21 @@ class TraceReport:
     @property
     def incomplete(self) -> bool:
         """True when the trace is known to miss calls, so a zero in it proves nothing."""
-        return bool(self.unseen or self.uncounted_clients)
+        return bool(self.damaged or self.unseen or self.uncounted_clients)
 
     @property
     def write_guard_unproven(self) -> bool:
         """Write rules were enforced, but something ran outside them."""
-        has_guard = self.read_only or bool(self.deny_write) or bool(self.allow_write)
-        return self.mode == "enforce" and has_guard and bool(self.unseen)
+        return self.mode == "enforce" and self._has_write_rules and bool(self.unseen)
+
+    @property
+    def audit_unproven(self) -> bool:
+        """The same for a run that only looks for writes the rules would block."""
+        return self.mode == "audit" and self._has_write_rules and bool(self.unseen)
+
+    @property
+    def _has_write_rules(self) -> bool:
+        return self.read_only or bool(self.deny_write) or bool(self.allow_write)
 
     @property
     def status(self) -> str:
@@ -442,6 +463,7 @@ class TraceReport:
             "allow_write": self.allow_write,
             "compute_region": self.compute_region,
             "instrumented": self.instrumented,
+            "damaged": self.damaged,
             "unmonitored_native_modules": list(self.unmonitored_native_modules),
             "unmonitored_programs": list(self.unmonitored_programs),
             "program_callers": dict(self.program_callers),

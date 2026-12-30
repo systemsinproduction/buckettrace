@@ -209,6 +209,9 @@ class PolicyConfig:
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
             raise ValueError(f"Invalid mode {self.mode!r}; expected one of {sorted(VALID_MODES)}")
+        _require_bool(self.read_only, "read_only")
+        _require_str_list(self.deny_write, "deny_write")
+        _require_str_list(self.allow_write, "allow_write")
         self.deny_write = [normalize_pattern(p) for p in self.deny_write]
         self.allow_write = [normalize_pattern(p) for p in self.allow_write]
         self.custom_hosts = [normalize_custom_host(h) for h in self.custom_hosts if h.strip()]
@@ -232,6 +235,11 @@ class PolicyConfig:
                 raise ValueError(f"Unknown pricing provider {prov!r}")
             if not isinstance(rates, dict):
                 raise ValueError(f"Pricing overrides for {prov!r} must be a dict")
+            unknown_fields = set(rates) - ALLOWED_PRICING_FIELDS
+            if unknown_fields:
+                raise ValueError(
+                    f"Unknown pricing override field(s) for {prov!r}: {sorted(unknown_fields)}"
+                )
             validated_pricing[prov] = {
                 k: _require_float(v, f"pricing.{prov}.{k}", minimum=0.0)
                 for k, v in rates.items()
@@ -586,8 +594,9 @@ class PolicyEngine:
 
         # 2. Strict allowlist: EVERY target URI must match an allow rule
         if self.config.allow_write:
+            matched: list[list[str]] = []  # For each URI the rules that allow it
             for uri in uris:
-                matched_pat = ""
+                rules: list[str] = []
                 for pat in self.config.allow_write:
                     if key_unknown:
                         # Only bucket-wide allow (e.g. gs://scratch/* or gs://scratch) permits unknown keys
@@ -595,23 +604,24 @@ class PolicyEngine:
                         if p_key in {None, "", "*"} and _pattern_applies_to_bucket(uri, pat):
                             u_scheme, u_bucket, _ = _split_uri_parts(uri)
                             if u_bucket:
-                                matched_pat = pat
-                                break
+                                rules.append(pat)
                     elif whole_tree:
                         if _pattern_covers_tree(uri, pat):
-                            matched_pat = pat
-                            break
+                            rules.append(pat)
                     elif _pattern_matches(uri, pat):
-                        matched_pat = pat
-                        break
-                if not matched_pat:
+                        rules.append(pat)
+                if not rules:
                     allowed_list = ", ".join(self.config.allow_write)
                     suffix = " (unresolvable object key)" if key_unknown else ""
                     return WriteDecision(
                         allowed=False,
                         matched_rule=f"outside --allow-write ({allowed_list}){suffix}",
                     )
-            return WriteDecision(allowed=True, matched_rule=f"--allow-write {self.config.allow_write[0]}")
+                matched.append(rules)
+            # `s3://*` says nothing about the bucket behind an access point. A rule with its name does.
+            names_it = all(any(not set("*?") & set(_split_uri_parts(r)[1] or "") for r in rules) for rules in matched)
+            if names_it or not (self.config.deny_write and bucket_hidden):
+                return WriteDecision(allowed=True, matched_rule=f"--allow-write {matched[0][0]}")
 
         # 3. An access point does not reveal its bucket, so deny rules cannot be checked against it
         if self.config.deny_write and bucket_hidden:

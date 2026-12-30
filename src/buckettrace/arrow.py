@@ -24,9 +24,11 @@ _REMOTE_CLASSES = {"S3FileSystem": "s3", "GcsFileSystem": "gcs"}
 _REBUILD: dict[str, Any] = {}
 
 
-def goes_through_proxy(endpoint: str) -> bool:
+def goes_through_proxy(endpoint: str, provider: str = "") -> bool:
     """True when buckettrace's own proxy sees, and counts, the requests of this client."""
     proxy = urlsplit(os.environ.get("BUCKETTRACE_PROXY_URL", "")).netloc
+    if not endpoint and provider == "gcs":  # The only variable that Google's C++ client looks at
+        endpoint = os.environ.get("CLOUD_STORAGE_EMULATOR_ENDPOINT", "")
     address = endpoint.split("://", 1)[-1].rstrip("/")
     return bool(proxy) and address == proxy
 
@@ -66,6 +68,7 @@ def install(
     if not native_types:
         return
     orig_base = fs_module.FileSystem
+    orig_pyfs = fs_module.PyFileSystem
 
     class GuardedHandler(fs_module.FileSystemHandler):  # type: ignore[misc]
         def __init__(self, native: Any, provider: str, endpoint: str) -> None:
@@ -76,11 +79,14 @@ def install(
             self.opened_at: Caller | None = current_origin()
 
         def _uncounted(self) -> None:
-            if not goes_through_proxy(self.endpoint):
+            if not goes_through_proxy(self.endpoint, self.provider):
                 uncounted(LABEL)
 
         def _write(self, operation: str, path: str, *, tree: bool = False) -> Callable[[str], None]:
-            bucket, _, key = str(path).lstrip("/").partition("/")
+            raw = str(path)
+            if "\\" in raw.lstrip("/").partition("/")[0]:
+                raw = raw.replace("\\", "/")
+            bucket, _, key = raw.lstrip("/").partition("/")
             done = check(
                 operation,
                 self.provider,
@@ -161,8 +167,16 @@ def install(
             self._run("DELETE", path, lambda: self.native.delete_file(path))
 
         def move(self, src: str, dest: str) -> None:
-            self._write("DELETE", src)
-            self._run("COPY", dest, lambda: self.native.move(src, dest))
+            both = [self._write("DELETE", src), self._write("COPY", dest)]
+            error = ""
+            try:
+                self.native.move(src, dest)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                raise
+            finally:
+                for done in both:
+                    done(error)
 
         def copy_file(self, src: str, dest: str) -> None:
             self._run("COPY", dest, lambda: self.native.copy_file(src, dest))
@@ -181,7 +195,7 @@ def install(
                 lambda: self.native.open_append_stream(path, compression=None, metadata=metadata),
             )
 
-    class GuardedFileSystem(fs_module.PyFileSystem):  # type: ignore[misc]
+    class GuardedFileSystem(orig_pyfs):  # type: ignore[misc,valid-type]
         @property
         def type_name(self) -> str:
             return str(self.handler.native.type_name)
@@ -233,7 +247,7 @@ def install(
                 if cls is not guarded:
                     return type.__instancecheck__(cls, obj)
                 # dataset.filesystem comes back from C++ as a plain PyFileSystem around our handler
-                if isinstance(obj, fs_module.PyFileSystem) and isinstance(obj.handler, GuardedHandler):
+                if isinstance(obj, orig_pyfs) and isinstance(obj.handler, GuardedHandler):
                     return isinstance(obj.handler.native, native_cls)
                 return isinstance(obj, native_cls)
 
@@ -266,6 +280,12 @@ def install(
     for name, provider in _REMOTE_CLASSES.items():
         if provider in native_types:
             setattr(fs_module, name, make_class(name, provider, native_types[provider]))
-    fs_module.LocalFileSystem = make_class("LocalFileSystem", "", fs_module.LocalFileSystem)
+    # Each of the others, such as LocalFileSystem, has a ``from_uri`` that opens a client of any kind
+    for name, cls in list(vars(fs_module).items()):
+        if name not in {"FileSystem", *_REMOTE_CLASSES} and isinstance(cls, type) and issubclass(cls, orig_base):
+            try:
+                setattr(fs_module, name, make_class(name, "", cls))
+            except TypeError:
+                continue  # A class that nobody may derive from
     _REBUILD["wrap"] = wrap
     _REBUILD["handler"] = GuardedHandler

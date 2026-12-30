@@ -82,18 +82,19 @@ def _library_folder(norm: str) -> str:
 def _is_install_folder(folder: str) -> bool:
     try:
         return any(name.endswith(".dist-info") for name in os.listdir(folder))
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
 @functools.lru_cache(maxsize=8192)
-def _classify_file(filename: str) -> tuple[int, str, str]:
+def _classify_file_in(filename: str, cwd: str) -> tuple[int, str, str]:
     """Return ``(kind, resolved path, display name)``; cached because every call walks the stack."""
     norm = filename.replace("\\", "/")
     base = os.path.basename(norm)
     try:
-        resolved = str(Path(filename).resolve())
-    except OSError:
+        path_obj = Path(filename) if os.path.isabs(filename) or not cwd else Path(cwd) / filename
+        resolved = str(path_obj.resolve())
+    except (OSError, ValueError):
         resolved = filename
     if resolved.startswith(_PACKAGE_DIR + os.sep):
         return (_INTERNAL, resolved, base)
@@ -114,6 +115,16 @@ def _classify_file(filename: str) -> tuple[int, str, str]:
     if inside:
         return (_LIBRARY, resolved, inside)
     return (_USER, resolved, base)
+
+
+def _classify_file(filename: str) -> tuple[int, str, str]:
+    if os.path.isabs(filename):
+        return _classify_file_in(filename, "")
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    return _classify_file_in(filename, cwd)
 
 
 @functools.lru_cache(maxsize=8192)

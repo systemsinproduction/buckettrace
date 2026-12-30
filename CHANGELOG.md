@@ -21,6 +21,7 @@ All notable changes to `buckettrace` will be documented in this file.
 - **Folder rules blocked allowed requests that name their objects in the body** (`delete_objects`, presigned form uploads) with urllib3 2, and without such rules they were counted twice.
 - **aiohttp and gcsfs requests counted twice** when the path contained `=`, `,`, a space, or other characters that aiohttp writes differently, as in `day=001/`.
 - **Protected writes passed when `--custom-host` was given as a URL,** as in `--custom-host http://minio.internal:9000`. It matched nothing, and the receipt still said `VERIFIED`. URLs, a slash at the end, and default ports now work, and a name that cannot match is refused.
+- **Protected writes could pass in plain HTTP requests** with a `prefix` in the query, which was taken for the name of the object, or with a `#` in the address.
 - S3 access points named by their ARN were counted twice, and an `--allow-write` rule with that ARN did not allow the write.
 - Uploads with `urllib` or `http.client` that the server refused before it had the whole body were missing from the report.
 - Requests that never got a connection were counted as calls.
@@ -42,20 +43,23 @@ All notable changes to `buckettrace` will be documented in this file.
 - `buckettrace run -- ./job.sh` failed for scripts without a `#!` line, which shells run themselves.
 - `buckettrace run -- python load.py <(gunzip -c data.gz)` failed, because files that the shell had opened were closed.
 - When buckettrace itself was killed, the command went on without it.
-- The proxy answered `503` when more than 8 requests were open, and refused bodies over 128 MiB (now 5 GiB).
+- The proxy answered `503` when more than 8 requests were open, and refused bodies over 128 MiB (now 5 GiB). It tried only the first address of a host name, so `localhost` failed when the server listened on the other one.
 - Empty `PYTHONPATH` entries, which stand for the current folder, were dropped.
 - Deny rules with a path missed keys containing a line break.
-- Deny rules with a path did not stop bucket-wide operations such as lifecycle rules, S3 `RenameObject` away from a protected folder, and GCS folder renames.
+- Deny rules with a path did not stop bucket-wide operations such as lifecycle rules, also inside a GCS batch request, S3 `RenameObject` away from a protected folder, and GCS folder renames.
 - `s3://` deny rules did not cover R2 and GCS buckets reached with an S3 client.
 - Writes through S3 access points were allowed although deny rules could not be checked against them.
-- S3 PrivateLink (VPC endpoint) hosts, S3 bucket names with an underscore, and `commondatastorage.googleapis.com` were not recognised in plain HTTP requests.
-- GCS prices: `$0.12/GiB` to the internet (was `$0.08`, the price above 150 TiB), and Google's price per pair of areas between regions (was `$0.02` everywhere).
+- S3 PrivateLink (VPC endpoint) hosts, S3 bucket names with an underscore, `s3-external-1.amazonaws.com`, and `commondatastorage.googleapis.com` were not recognised in plain HTTP requests.
+- GCS prices: `$0.12/GiB` to the internet (was `$0.08`, the price above 150 TiB), and Google's price per pair of areas between regions (was `$0.02` everywhere). Reads from the multi-regions `us`, `eu`, and `asia` cost nothing extra within the same area.
+- The summary failed on consoles that cannot show every character of the command.
 
 ### Changed
 - `buckettrace run` and `pytest --buckettrace` now fail (exit 2 / session failure) when write rules or limits are on and something ran that could not be checked. 0.1.0 only printed a warning. Accept known cases by name with `--allow-untraced`.
 - The summary of `buckettrace run` goes to standard error. It used to end up in the command's own output, for example in `run -- python export.py > out.csv`.
 - New status `INCOMPLETE` for traces that miss calls. Limits that cannot be judged fail instead of passing, also in `buckettrace diff`.
 - Object keys are compared with letter case in allow rules and without it in deny rules, so a mistake blocks too much rather than too little. 0.1.0 ignored case in both.
+- `--fail-on-audit` also fails when something ran that could not be checked.
+- `buckettrace report` refuses traces from 0.1.0 and traces without their events, and `verify-receipt` refuses receipts whose numbers contradict their rules.
 - Receipt schema 2, with `unmonitored_programs`, `acknowledged_untraced`, `uncounted_clients`, and `proxy_upstream`.
 - The hooks add 0.2 to 0.3 ms per call, down from about 1.3 ms.
 - A command that is ended by a signal gives the usual shell exit code (`128 + n`).

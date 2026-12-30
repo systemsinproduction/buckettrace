@@ -26,14 +26,18 @@ from buckettrace.journal import (
     STILL_RUNNING,
     CollectedTraces,
     Journal,
+    NamedProgram,
     StartedChild,
     collect_traces,
+    is_running,
     mark_lost,
+    named_programs,
     read_traces,
     still_running,
 )
 from buckettrace.models import (
     NATIVE_STORAGE_MODULES,
+    PYARROW_INTERNALS,
     BucketBudgetExceededError,
     BucketWriteBlockedError,
     StorageEvent,
@@ -48,6 +52,7 @@ from buckettrace.uri import (
     access_point_name,
     classify_botocore_operation,
     describe_native_write,
+    fold_header_pair,
     normalize_custom_host,
     parse_http_storage_request,
 )
@@ -62,6 +67,8 @@ _HOOK_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
 _HOOK_LAYER: contextvars.ContextVar[str] = contextvars.ContextVar(
     "buckettrace_hook_layer", default=""
 )
+# What httpcore is sending right now, see ``_is_passed_on``
+_HTTPCORE_REQUEST: contextvars.ContextVar[Any] = contextvars.ContextVar("buckettrace_httpcore", default=None)
 _APPROVED: contextvars.ContextVar[_Approval | None] = contextvars.ContextVar(
     "buckettrace_approved", default=None
 )
@@ -273,23 +280,25 @@ def _decode_header_part(val: Any) -> str:
 
 
 def _normalize_headers(headers: Any, base: Any = None) -> dict[str, str]:
+    """Normalize headers from Mapping, bytes/str, or iterable of (k, v) tuples.
+
+    ``base`` holds the defaults of a session, which a header of the request replaces.
+    """
     out: dict[str, str] = {}
     for src in (base, headers):
-        if src is None:
-            continue
-        if isinstance(src, Mapping):
-            for k, v in src.items():
-                out[_decode_header_part(k)] = _decode_header_part(v)
-        elif hasattr(src, "items"):
+        if hasattr(src, "items"):
             try:
-                for k, v in src.items():
-                    out[_decode_header_part(k)] = _decode_header_part(v)
+                pairs = list(src.items())
             except (AttributeError, TypeError, ValueError):
                 continue
         elif isinstance(src, Iterable) and not isinstance(src, (str, bytes, bytearray)):
-            for item in src:
-                if isinstance(item, tuple) and len(item) == 2:
-                    out[_decode_header_part(item[0])] = _decode_header_part(item[1])
+            pairs = [item for item in src if isinstance(item, tuple) and len(item) == 2]
+        else:
+            continue
+        found: dict[str, str] = {}
+        for name, value in pairs:
+            fold_header_pair(found, _decode_header_part(name), _decode_header_part(value))
+        out.update(found)
     return out
 
 
@@ -458,9 +467,9 @@ class TraceRecorder:
         self._programs: dict[str, str] = {}
         self._uncounted: set[str] = set()
         self._expected: list[StartedChild] = []
-        self._named: list[tuple[str, str]] = []
-        self._behind: list[tuple[str, str, bool]] = []
+        self._named: list[NamedProgram] = []
         self._watched: weakref.WeakSet[Any] = weakref.WeakSet()  # Popen objects of started programs
+        self._transports: list[Any] = []  # What an event loop has instead
         self.damaged = False  # A trace that should be part of this one was lost
 
     def add_custom_host(self, host_or_url: str) -> None:
@@ -513,40 +522,43 @@ class TraceRecorder:
         if self.journal is not None:
             self.journal.write("child", child=asdict(child))
 
-    def expect_program(self, name: str, caller: str) -> None:
+    def expect_program(self, program: NamedProgram) -> None:
         """Remember a program without a known process id that has to report in under its name."""
         with self._lock:
-            self._named.append((name, caller))
+            self._named.append(program)
         if self.journal is not None:
-            self.journal.write("named", name=name, caller=caller)
-
-    def expect_later(self, name: str, caller: str, *, sure: bool) -> None:
-        """Remember Python that a shell leaves behind, and that may start when its caller has long gone on."""
-        with self._lock:
-            self._behind.append((name, caller, sure))
-        if self.journal is not None:
-            self.journal.write("behind", name=name, caller=caller, sure=sure)
+            self.journal.write("named", program=asdict(program))
 
     def child_ended(self, pid: int) -> None:
         """Our own program ended this child."""
         now = time.time()
         with self._lock:
-            known = [c for c in self._expected if c.pid == pid and not c.ended]
-            for child in known:
-                child.ended = now
+            known: list[StartedChild | NamedProgram] = [c for c in self._expected if c.pid == pid]
+            known += [p for p in self._named if p.shell_pid == pid]
+            known = [one for one in known if not one.ended]
+            for one in known:
+                one.ended = now
         if known and self.journal is not None:
             self.journal.write("ended", pid=pid, at=now)
 
     def watch(self, child: Any) -> None:
         """Keep an eye on a started program, which may go on after this process has ended."""
-        self._watched.add(child)
+        if hasattr(child, "poll"):
+            self._watched.add(child)
+            return
+        with self._lock:  # Those of uvloop allow no weak references, so forget them once they have ended
+            self._transports = [t for t in self._transports if t.get_returncode() is None]
+            self._transports.append(child)
 
     def running_children(self) -> list[int]:
         """Process ids of started programs that still run, a shell in the background for example."""
         # subprocess keeps those that nobody holds on to in ``_active`` until they end
         abandoned = getattr(sys.modules.get("subprocess"), "_active", None) or []
         watched = set(self._watched)
-        return sorted({c.pid for c in (*watched, *abandoned) if c.poll() is None})
+        pids = {c.pid for c in (*watched, *abandoned) if c.poll() is None}
+        # A loop that is closed learns no more about the end of its programs
+        open_ones = [t.get_pid() for t in self._transports if t.get_returncode() is None]
+        return sorted(pids | {pid for pid in open_ones if pid and is_running(pid)})
 
     def own_traces(self) -> CollectedTraces:
         """What this process itself expects of its children."""
@@ -554,7 +566,6 @@ class TraceRecorder:
             return CollectedTraces(
                 expected=list(self._expected),
                 named=list(self._named),
-                behind=list(self._behind),
                 running=self.running_children(),
             )
 
@@ -566,8 +577,8 @@ class TraceRecorder:
         self._uncounted = set()
         self._expected = []
         self._named = []
-        self._behind = []
         self._watched = weakref.WeakSet()
+        self._transports = []
         self.journal = None
         if self.fork_trace_dir:
             try:
@@ -702,6 +713,7 @@ class TraceRecorder:
         for name, caller in others.silent_programs().items():
             programs.setdefault(name, caller)
         proxy_url = os.environ.get("BUCKETTRACE_PROXY_URL", "").strip()
+        is_damaged = bool(others.errors or self.damaged)
         return analyze_events(
             events,
             policy=self.policy,
@@ -709,7 +721,8 @@ class TraceRecorder:
             duration_seconds=elapsed,
             child_exit_code=child_exit_code,
             tool_version=__version__,
-            instrumented=not others.errors and not self.damaged,
+            instrumented=not is_damaged,
+            damaged=is_damaged,
             unmonitored_native_modules=native,
             unmonitored_programs=programs,
             uncounted_clients=uncounted,
@@ -731,6 +744,7 @@ def _after_fork_child() -> None:
     """Give a forked child fresh locks and its own trace, so its calls reach the parent's report."""
     global _GLOBAL_LOCK
     _GLOBAL_LOCK = threading.RLock()
+    CHILD_GUARDS.check_fork()
     _OPEN_CALLS.clear()  # They belong to the parent
     for rec in list(_RECORDER_STACK):
         rec.continue_after_fork()
@@ -1334,7 +1348,11 @@ def _patch_http_client() -> None:
         lines = [bytes(line).decode("latin-1") for line in getattr(conn, "_buffer", ())]
         words = lines[0].split(" ") if lines else []
         if len(words) == 3:
-            headers = dict(line.split(": ", 1) for line in lines[1:] if ": " in line)
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ": " in line:
+                    hk, hv = line.split(": ", 1)
+                    fold_header_pair(headers, hk, hv)
             try:
                 _judge(conn, words[0], _build_conn_url(conn, words[1]), headers, body, None)
             except BucketWriteBlockedError:
@@ -1426,7 +1444,7 @@ def _patch_http_client() -> None:
         setattr(self, "_buckettrace_raw_put", None)
         hdrs: dict[str, str] = {}
         for hname, hvals in raw_put["headers"]:
-            hdrs[_decode_header_part(hname)] = ", ".join(_decode_header_part(v) for v in hvals)
+            fold_header_pair(hdrs, _decode_header_part(hname), ", ".join(_decode_header_part(v) for v in hvals))
         full_url = _build_conn_url(self, raw_put["url"])
         kind = _judge(self, raw_put["method"], full_url, hdrs, message_body, raw_put["caller"])
         if kind == "foreign":
@@ -1617,11 +1635,12 @@ def _patch_httpx(name: str = "httpx") -> None:
         call = _start_call(str(request.method), full_url, hdrs, body, source)
         if call is None:
             _pop_header_all_ci(getattr(request, "headers", None), "x-buckettrace-traced")
-        elif isinstance(call, _Call):
-            # Nobody tells when a transport of another kind sends something
-            transport = getattr(client, "_transport_for_url", lambda _: None)(request.url)
-            standard = tuple(getattr(mod, n) for n in ("HTTPTransport", "AsyncHTTPTransport") if hasattr(mod, n))
-            call.watched = isinstance(transport, standard)
+        else:
+            if isinstance(call, _Call):
+                # Nobody tells when a transport of another kind sends something
+                transport = getattr(client, "_transport_for_url", lambda _: None)(request.url)
+                standard = tuple(getattr(mod, n) for n in ("HTTPTransport", "AsyncHTTPTransport") if hasattr(mod, n))
+                call.watched = isinstance(transport, standard)
             if _is_proxy_target(full_url):
                 request.headers["X-Buckettrace-Traced"] = os.environ["BUCKETTRACE_TRACE_NONCE"]
         return call
@@ -1820,7 +1839,7 @@ def _patch_httpcore(name: str = "httpcore") -> None:
     mod = sys.modules[name]
 
     def start(request: Any, *, is_async: bool) -> _Call | _Approval | None:
-        if not _hooks_active() or _hooks_off():
+        if not _hooks_active() or _hooks_off() or _is_passed_on(request):
             return None
         scheme, host = request.url.scheme.decode("ascii"), request.url.host.decode("ascii")
         target = request.url.target.decode("ascii")
@@ -1834,51 +1853,75 @@ def _patch_httpcore(name: str = "httpcore") -> None:
         )
         if call is None:
             return None
-        if isinstance(call, _Call) and _is_proxy_target(full_url):
+        if _is_proxy_target(full_url):
             nonce = os.environ["BUCKETTRACE_TRACE_NONCE"].encode("ascii")
-            request.headers = [*request.headers, (b"X-Buckettrace-Traced", nonce)]
+            request.headers = [
+                *((k, v) for k, v in request.headers if k.lower() != b"x-buckettrace-traced"),
+                (b"X-Buckettrace-Traced", nonce),
+            ]
         _count_departures(request, call.approval if isinstance(call, _Call) else call, is_async=is_async)
         return call
 
-    if not _is_hooked(mod.ConnectionPool, "handle_request"):
-        orig = mod.ConnectionPool.handle_request
+    @contextmanager
+    def on_its_way(call: _Call | _Approval, request: Any) -> Iterator[None]:
+        token = _HTTPCORE_REQUEST.set(request)
+        sending = _handed_down("httpcore", call) if isinstance(call, _Approval) else call.on_its_way("httpcore")
+        try:
+            with sending:
+                yield
+        finally:
+            _reset(_HTTPCORE_REQUEST, token)
+
+    def finish(call: _Call | _Approval, response: Any) -> None:
+        (call.answered if isinstance(call, _Approval) else call.finish)(response.status, response.headers)
+
+    def hook(cls: Any) -> None:
+        orig = cls.handle_request
 
         @functools.wraps(orig)
         def handle_request(self: Any, request: Any) -> Any:
             call = start(request, is_async=False)
             if call is None:
                 return orig(self, request)
-            if isinstance(call, _Approval):
-                with _handed_down("httpcore", call):
-                    response = orig(self, request)
-                call.answered(response.status, response.headers)
-                return response
-            with call.on_its_way("httpcore"):
+            with on_its_way(call, request):
                 response = orig(self, request)
-            call.finish(response.status, response.headers)
+            finish(call, response)
             return response
 
-        _hook(mod.ConnectionPool, "handle_request", handle_request)
+        _hook(cls, "handle_request", handle_request)
 
-    if not _is_hooked(mod.AsyncConnectionPool, "handle_async_request"):
-        orig_async = mod.AsyncConnectionPool.handle_async_request
+    def hook_async(cls: Any) -> None:
+        orig = cls.handle_async_request
 
-        @functools.wraps(orig_async)
+        @functools.wraps(orig)
         async def handle_async_request(self: Any, request: Any) -> Any:
             call = start(request, is_async=True)
             if call is None:
-                return await orig_async(self, request)
-            if isinstance(call, _Approval):
-                with _handed_down("httpcore", call):
-                    response = await orig_async(self, request)
-                call.answered(response.status, response.headers)
-                return response
-            with call.on_its_way("httpcore"):
-                response = await orig_async(self, request)
-            call.finish(response.status, response.headers)
+                return await orig(self, request)
+            with on_its_way(call, request):
+                response = await orig(self, request)
+            finish(call, response)
             return response
 
-        _hook(mod.AsyncConnectionPool, "handle_async_request", handle_async_request)
+        _hook(cls, "handle_async_request", handle_async_request)
+
+    # A program may open a single connection without a pool around it
+    for cls in (mod.ConnectionPool, mod.HTTPConnection):
+        if not _is_hooked(cls, "handle_request"):
+            hook(cls)
+    for cls in (mod.AsyncConnectionPool, mod.AsyncHTTPConnection):
+        if not _is_hooked(cls, "handle_async_request"):
+            hook_async(cls)
+
+
+def _is_passed_on(request: Any) -> bool:
+    """True when a pool of httpcore gives the request that it was asked to send to one of its connections.
+
+    That is the same request, or one made from it for a company proxy, which keeps its ``extensions``.
+    Another request may start in between, when the body is read from a generator.
+    """
+    current = _HTTPCORE_REQUEST.get()
+    return current is not None and request.extensions is current.extensions
 
 
 def _count_departures(request: Any, approval: _Approval, *, is_async: bool) -> None:
@@ -1977,10 +2020,10 @@ def _patch_tornado() -> None:
             answer = sys.modules["tornado.concurrent"].Future()
             answer.set_result(mod.HTTPResponse(request, 599, error=exc, request_time=0.0))
             return answer
+        if call is not None and _is_proxy_target(request.url):
+            request.headers["X-Buckettrace-Traced"] = os.environ["BUCKETTRACE_TRACE_NONCE"]
         if not isinstance(call, _Call):
             return orig(self, request, raise_error, **kwargs)
-        if _is_proxy_target(request.url):
-            request.headers["X-Buckettrace-Traced"] = os.environ["BUCKETTRACE_TRACE_NONCE"]
         _TORNADO_CALLS[request] = call
         if first is not None:
             _TORNADO_CALLS[first] = call
@@ -2045,14 +2088,14 @@ def _note_launch(
         for name in launch.gaps:
             rec.add_program(name, where)
         if launch.program and not pid:
-            rec.expect_program(launch.program, where)
+            rec.expect_program(NamedProgram(launch.program, where))
         if launch.expect_label and pid:
-            rec.expect_child(StartedChild(pid, launch.expect_label, where, is_copy=is_copy, since=since))
-        for name in launch.maybe:
-            if not pid or name != launch.expect_label:
-                rec.expect_program(name, where)
-        for name, sure in launch.behind:
-            rec.expect_later(name, where, sure=sure)
+            child = StartedChild(
+                pid, launch.expect_label, where, is_copy=is_copy, since=since, program=launch.program
+            )
+            rec.expect_child(child)
+        for program in named_programs(launch, where, pid or 0):
+            rec.expect_program(program)
 
 
 def _watch_child(child: Any) -> None:
@@ -2087,7 +2130,7 @@ def _check_native_write(
         recorders, parsed, bytes_attempted=0, hook_source="pyarrow", caller=caller
     )
     started = time.monotonic()
-    counted_by_proxy = arrow.goes_through_proxy(endpoint)
+    counted_by_proxy = arrow.goes_through_proxy(endpoint, provider)
 
     def finished(error: str) -> None:
         if counted_by_proxy:
@@ -2129,6 +2172,7 @@ _MODULE_PATCHES: dict[str, Any] = {
     "aiohttp.client": _patch_aiohttp,
     "aiohttp.client_reqrep": _patch_aiohttp_reqrep,
     "pyarrow.fs": _patch_pyarrow,
+    "_interpreters": lambda: coverage.patch_interpreters(_hooks_active, _note_launch),
     "grpc": lambda: coverage.patch_grpc(sys.modules["grpc"], _note_grpc_call),
     "grpc.aio": lambda: coverage.patch_grpc(sys.modules["grpc.aio"], _note_grpc_call),
     "awscrt.s3": lambda: coverage.patch_awscrt_s3(sys.modules["awscrt.s3"], _note_native_client),
@@ -2161,9 +2205,19 @@ _MODULE_PATCHES: dict[str, Any] = {
     "asyncio.base_events": lambda: callers.patch_event_loop(
         sys.modules["asyncio.base_events"].BaseEventLoop, _hooks_active
     ),
-    "uvloop": lambda: callers.patch_event_loop(getattr(sys.modules["uvloop"], "Loop", None), _hooks_active),
-    "winloop": lambda: callers.patch_event_loop(getattr(sys.modules["winloop"], "Loop", None), _hooks_active),
+    "uvloop": lambda: _patch_native_event_loop("uvloop"),
+    "winloop": lambda: _patch_native_event_loop("winloop"),
+    "rloop": lambda: _patch_native_event_loop("rloop"),
 }
+
+
+def _patch_native_event_loop(name: str) -> None:
+    loop = getattr(sys.modules[name], "Loop", None)
+    callers.patch_event_loop(loop, _hooks_active)
+    if loop is not None:
+        coverage.patch_loop_subprocess(loop, _hooks_active, _note_launch, _watch_child)
+
+
 _NATIVE_MODULES = frozenset(NATIVE_STORAGE_MODULES)
 # These patch functions keep their own record, because tests replace the modules behind them
 _SELF_TRACKED = frozenset(
@@ -2200,10 +2254,15 @@ def _patch_loaded_module(name: str) -> None:
             rec.add_native_modules([label])
 
 
+def forget_module(name: str) -> None:
+    """The next import of ``name`` loads another file, which needs its own hooks."""
+    _PATCHED_TARGETS.discard(name)
+
+
 def _ensure_hooks_installed() -> None:
     global _IMPORT_FINDER, _FORK_HANDLER_REGISTERED
     first_time = _IMPORT_FINDER is None
-    if first_time and "pyarrow.fs" in sys.modules:
+    if first_time and any(m in sys.modules for m in ("pyarrow.fs", *PYARROW_INTERNALS)):
         # A filesystem opened before this point talks to the cloud unseen, and cannot be found again
         _OPEN_CLIENTS.add_untracked("pyarrow.fs (imported before the guard)")
     for mod_name in list(_MODULE_PATCHES):
@@ -2315,7 +2374,6 @@ class GuardSession:
                 own = self.recorder.own_traces()
                 traces.expected.extend(own.expected)
                 traces.named.extend(own.named)
-                traces.behind.extend(own.behind)
                 traces.running.extend(own.running)
             return self.recorder.build_report(traces=traces)
         return self._report

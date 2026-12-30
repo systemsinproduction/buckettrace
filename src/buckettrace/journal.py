@@ -9,14 +9,13 @@ import sys
 import threading
 import time
 import uuid
-from collections import Counter
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from buckettrace.models import StorageEvent
-from buckettrace.processes import NOT_SEEN_YET, python_program
+from buckettrace.processes import NOT_SEEN_YET, Launch, python_program
 
 _PREFIX = "trace-"
 _BROKEN_PREFIX = "broken-"
@@ -30,8 +29,9 @@ _START_UP_SECONDS = 5.0
 
 def _process_role() -> str:
     """``helper`` for multiprocessing's fork server, which never runs user code itself."""
-    argv = " ".join(getattr(sys, "orig_argv", sys.argv)[:6])
-    return HELPER if "multiprocessing.forkserver" in argv else "program"
+    code = python_program(getattr(sys, "orig_argv", sys.argv))
+    starts_server = code.startswith("-c ") and "from multiprocessing.forkserver import main; main(" in code
+    return HELPER if starts_server else "program"
 
 
 def lost_mark(root: Path) -> Path:
@@ -45,8 +45,9 @@ def lost_mark(root: Path) -> Path:
 
 def mark_lost(directory: str | Path) -> None:
     """Tell the reader that a process could not reach its trace."""
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     try:
-        os.close(os.open(lost_mark(Path(directory).parent), os.O_WRONLY | os.O_CREAT, 0o600))
+        os.close(os.open(lost_mark(Path(directory).parent), flags, 0o600))
     except OSError:
         return
 
@@ -119,9 +120,8 @@ class Journal:
         mark_lost(self.directory)
 
     def close(self) -> None:
+        """Say that the program has ended. Calls that a thread or ``__del__`` makes even later still count."""
         self.write("exit")
-        with self._lock:
-            self._open = False
 
 
 @dataclass
@@ -132,6 +132,7 @@ class ProcessTrace:
     name: str = ""  # What this Python runs, see ``python_program``
     at: float = 0.0
     finished: bool = False
+    trace: str = ""  # The name of its file
 
 
 @dataclass
@@ -145,6 +146,7 @@ class StartedChild:
     since: float = 0.0  # Only a report after this moment counts: ``os.exec*`` keeps the process id
     started: float = field(default_factory=time.time)
     ended: float = 0.0  # When our program ended it
+    program: str = ""  # What it runs, as far as that is known
 
     def answered_by(self, process: ProcessTrace) -> bool:
         if process.role == FORKED and not self.is_copy:
@@ -154,7 +156,39 @@ class StartedChild:
     @property
     def ended_at_once(self) -> bool:
         """True when our program ended it before Python can have started."""
-        return 0 < self.ended < self.started + _START_UP_SECONDS
+        return _ended_at_once(self.pid, self.started, self.ended)
+
+
+def _ended_at_once(pid: int, started: float, ended: float) -> bool:
+    if not 0 < ended < started + _START_UP_SECONDS:
+        return False
+    # It may have ignored the signal. Much later another program may have got its process id.
+    return time.time() - ended > 60.0 or not is_running(pid)
+
+
+@dataclass
+class NamedProgram:
+    """Python that has to report in under its name, because no process id of its own is known."""
+
+    name: str
+    caller: str
+    shell_pid: int = 0  # Of the shell that starts it, if that is known
+    later: bool = False  # Left behind in the background, where it may start when its caller has long gone on
+    sure: bool = True  # The shell surely gets there
+    started: float = field(default_factory=time.time)
+    ended: float = 0.0  # When our program ended the shell
+    noted_by: str = ""  # The trace that says so, which is no report of the program itself
+
+    def is_run_by(self, process: ProcessTrace) -> bool:
+        if process.role in {FORKED, HELPER} or (self.noted_by and process.trace == self.noted_by):
+            return False
+        if "$" in self.name:  # `python "$SCRIPT"`: only the shell knows what stands for the variable
+            parts = re.split(r"\$(?:\(\(\.\.\.\)\)|\(\.\.\.\)|\{[^}]*\}|\w+|[@*#?$!-])", self.name)
+            return re.match(".*".join(re.escape(p) for p in parts), process.name, re.DOTALL) is not None
+        # Poetry starts a project's own commands as `python -c "... sys.argv = ['name'] ... import_module(...)"`
+        return process.name == self.name or (
+            process.name.startswith("-c ") and "import_module(" in process.name and f"'{self.name}'" in process.name
+        )
 
 
 @dataclass
@@ -166,60 +200,89 @@ class CollectedTraces:
     programs: dict[str, str] = field(default_factory=dict)  # program name -> where it was started
     uncounted: set[str] = field(default_factory=set)
     expected: list[StartedChild] = field(default_factory=list)
-    # Programs that a shell or ``os.exec*`` started and that may be Python: name, caller
-    named: list[tuple[str, str]] = field(default_factory=list)
-    # Python that a shell left behind in the background: name, caller, and whether the shell surely got there
-    behind: list[tuple[str, str, bool]] = field(default_factory=list)
+    named: list[NamedProgram] = field(default_factory=list)
     running: list[int] = field(default_factory=list)  # Programs that outlived the process that started them
     processes: list[ProcessTrace] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
-
-    def has_reported(self, child: StartedChild) -> bool:
-        return any(child.answered_by(p) for p in self.processes)
 
     def child_ended(self, pid: int, at: float) -> None:
         for child in self.expected:
             if child.pid == pid and not child.ended:
                 child.ended = at
+        for program in self.named:
+            if program.shell_pid == pid and not program.ended:
+                program.ended = at
+
+    def unanswered(self) -> tuple[list[StartedChild], list[NamedProgram]]:
+        """What was started and has not reported in. Each report speaks for one start only.
+
+        The surest matches come first: by process id and by what runs, then by one of them.
+        """
+        free = dict(enumerate(self.processes))
+        by_id: dict[int, list[int]] = {}
+        by_parent: dict[int, list[int]] = {}
+        by_name: dict[str, list[int]] = {}
+        for number, process in reversed(free.items()):
+            by_id.setdefault(process.pid, []).append(number)
+            by_parent.setdefault(process.ppid, []).append(number)
+            by_name.setdefault("-c" if process.name.startswith("-c ") else process.name, []).append(number)
+
+        def take(numbers: list[int], fits: Callable[[ProcessTrace], bool]) -> bool:
+            while numbers and numbers[-1] not in free:
+                numbers.pop()
+            found = next((n for n in reversed(numbers) if n in free and fits(free[n])), None)
+            if found is not None:
+                del free[found]
+            return found is not None
+
+        def runs(child: StartedChild) -> Callable[[ProcessTrace], bool]:
+            wanted = NamedProgram(child.program, child.caller)
+            return lambda p: child.answered_by(p) and bool(child.program) and wanted.is_run_by(p)
+
+        def is_program(process: ProcessTrace) -> bool:
+            return process.role != FORKED
+
+        def has_the_name(one: NamedProgram) -> bool:
+            if "$" in one.name:
+                return take(sorted(free, reverse=True), one.is_run_by)
+            return take(by_name.get(one.name, []), one.is_run_by) or take(by_name.get("-c", []), one.is_run_by)
+
+        # ``os.exec*`` keeps the process id, so the last program under it is the one to look for first
+        children = sorted(self.expected, key=lambda c: -c.since)
+        children = [c for c in children if not take(by_id.get(c.pid, []), runs(c))]
+        children = [c for c in children if not take(by_id.get(c.pid, []), c.answered_by)]
+        children = [c for c in children if not take(by_parent.get(c.pid, []), runs(c))]
+        named = sorted(self.named, key=lambda n: not n.sure)
+        named = [n for n in named if not n.shell_pid or not take(by_parent.get(n.shell_pid, []), n.is_run_by)]
+        named = [n for n in named if not has_the_name(n)]
+        children = [c for c in children if not take(by_parent.get(c.pid, []), c.answered_by)]
+        # The name may be written in another way, as with `python *.py`
+        named = [n for n in named if not n.shell_pid or not take(by_parent.get(n.shell_pid, []), is_program)]
+        reported = {pid for number, p in enumerate(self.processes) if number not in free for pid in (p.pid, p.ppid)}
+        # A shell that our program ended did start Python with hooks, but did not get to its last command
+        named = [n for n in named if not (n.ended and n.shell_pid in reported)]
+        named = [n for n in named if not _ended_at_once(n.shell_pid, n.started, n.ended)]
+        return ([c for c in children if not c.ended_at_once], named)
 
     def silent_programs(self) -> dict[str, str]:
         """Programs that should have reported in as hooked Python and did not, with their callers."""
-        silent: dict[str, str] = {}
-        needed: Counter[str] = Counter()
-        for child in self.expected:
-            if self.has_reported(child):
-                needed[child.name] += 1
-            elif not child.ended_at_once:
-                silent.setdefault(f"{child.name} (did not load the hooks)", child.caller)
-        for name, caller in self.named:
-            needed[name] += 1
-            if self._count_reports_of(name) < needed[name]:
-                silent.setdefault(f"{_shown(name)} (did not load the hooks)", caller)
-        for name, caller in self.not_seen_yet(sure=True):
-            silent.setdefault(f"{_shown(name)} {NOT_SEEN_YET}", caller)
+        children, named = self.unanswered()
+        silent = {f"{c.name} (did not load the hooks)": c.caller for c in reversed(children)}
+        for one in named:
+            if one.sure:
+                why = NOT_SEEN_YET if one.later or is_running(one.shell_pid) else "(did not load the hooks)"
+                silent.setdefault(f"{_shown(one.name)} {why}", one.caller)
         return silent
 
-    def not_seen_yet(self, *, sure: bool) -> list[tuple[str, str]]:
-        """Python in the background that has not reported in: what surely runs, or what may run as well."""
-        started: Counter[str] = Counter(name for name, _ in self.named)
-        waiting: list[tuple[str, str]] = []
-        for name, caller, runs in self.behind:
-            if runs or not sure:
-                started[name] += 1
-                if self._count_reports_of(name) < started[name]:
-                    waiting.append((name, caller))
-        return waiting
+    def starts_later(self) -> bool:
+        """True when a shell surely starts Python in the background that has not reported in yet."""
+        return any(n.later and n.sure for n in self.unanswered()[1])
 
-    def _count_reports_of(self, name: str) -> int:
-        names: Iterable[str] = (p.name for p in self.processes if p.role not in {FORKED, HELPER})
-        if "$" in name:  # `python "$SCRIPT"`: only the shell knows what stands for the variable
-            parts = re.split(r"\$(?:\(\(\.\.\.\)\)|\(\.\.\.\)|\{[^}]*\}|\w+|[@*#?$!-])", name)
-            pattern = re.compile(".*".join(re.escape(part) for part in parts), re.DOTALL)
-            return sum(pattern.match(n) is not None for n in names)
-        # Poetry starts a project's own commands as `python -c "... sys.argv = ['name'] ... import_module(...)"`
-        return sum(
-            n == name or (n.startswith("-c ") and "import_module(" in n and f"'{name}'" in n) for n in names
-        )
+
+def named_programs(launch: Launch, caller: str, pid: int) -> list[NamedProgram]:
+    """What has to report in under its name after ``launch``, which has got the process id ``pid`` if any."""
+    found = [NamedProgram(n, caller, shell_pid=pid) for n in launch.maybe if not pid or n != launch.expect_label]
+    return found + [NamedProgram(n, caller, shell_pid=pid, later=True, sure=sure) for n, sure in launch.behind]
 
 
 def _shown(name: str) -> str:
@@ -234,6 +297,10 @@ def _read_file(path: Path, out: CollectedTraces) -> None:
         time.sleep(0.02)  # A running child may be in the middle of a line
         raw = path.read_bytes()
     else:
+        if b"\n" not in raw:
+            # Ended while it wrote its first line, before any of the program ran. If it should have
+            # reported, whoever started it still waits for that.
+            return
         raise ValueError("last line is cut off")
     proc: ProcessTrace | None = None
     unanswered: dict[int, dict[str, Any]] = {}  # Requests that went out, by number
@@ -247,6 +314,7 @@ def _read_file(path: Path, out: CollectedTraces) -> None:
                 str(item["role"]),
                 str(item["name"]),
                 float(item["at"]),
+                trace=path.name,
             )
             out.processes.append(proc)
         elif proc is None:
@@ -267,9 +335,7 @@ def _read_file(path: Path, out: CollectedTraces) -> None:
         elif kind == "child":
             out.expected.append(StartedChild(**item["child"]))
         elif kind == "named":
-            out.named.append((str(item["name"]), str(item["caller"])))
-        elif kind == "behind":
-            out.behind.append((str(item["name"]), str(item["caller"]), bool(item["sure"])))
+            out.named.append(replace(NamedProgram(**item["program"]), noted_by=path.name))
         elif kind == "ended":
             out.child_ended(int(item["pid"]), float(item["at"]))
         elif kind == "running":
@@ -302,7 +368,7 @@ STILL_RUNNING = "a child process that is still running"
 
 def still_running(traces: CollectedTraces, *, patience: float) -> bool:
     """True when a child outlives the guard. Give those that are about to end some time."""
-    if traces.not_seen_yet(sure=True):
+    if traces.starts_later():
         return True  # It needs the files of the guard once it starts
     open_pids = [p.pid for p in traces.processes if not p.finished and p.role != HELPER] + traces.running
     deadline = time.monotonic() + patience
@@ -362,11 +428,12 @@ def collect_traces(
         if own is not None:
             out.expected.extend(own.expected)
             out.named.extend(own.named)
-            out.behind.extend(own.behind)
             out.running.extend(own.running)
-        waiting = any(not out.has_reported(c) and is_running(c.pid) for c in out.expected)
+        children, named = out.unanswered()
+        waiting = any(is_running(c.pid) for c in children) or any(is_running(n.shell_pid) for n in named)
         # What a shell may have left behind needs a moment to start as well
-        waiting = waiting or bool(out.not_seen_yet(sure=time.monotonic() > started + 1.0))
+        only_sure = time.monotonic() > started + 1.0
+        waiting = waiting or any(n.later and (n.sure or not only_sure) for n in named)
         if not waiting or time.monotonic() >= deadline:
             return out
         time.sleep(0.05)

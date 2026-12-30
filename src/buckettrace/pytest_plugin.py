@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from buckettrace.hooks import INHERITED_SESSIONS, GuardSession
-from buckettrace.models import StorageEvent, TraceReport, atomic_write_text
+from buckettrace.models import StorageEvent, TraceReport, atomic_write_text, is_native_client
 from buckettrace.policy import (
     BudgetConfig,
     PolicyConfig,
@@ -179,7 +179,8 @@ def pytest_addoption(parser: Any) -> None:
         "--buckettrace-fail-on-audit",
         action="store_true",
         default=False,
-        help="Fail test session in audit mode if any protected write would have been blocked.",
+        help="Fail test session in audit mode if any protected write would have been blocked, or if something "
+        "could not be checked.",
     )
     group.addoption(
         "--buckettrace-allow-blocked-in-tests",
@@ -339,7 +340,8 @@ class _XdistCollector:
         workeroutput = getattr(node, "workeroutput", None)
         if not isinstance(workeroutput, dict):
             # The worker crashed. On this machine its calls are on disk; from elsewhere they are lost.
-            if not getattr(node.gateway.spec, "popen", False):
+            traces = Path(self._bt_session.child_trace_dir).glob("trace-*.jsonl")
+            if not (getattr(node.gateway.spec, "popen", False) and any(traces)):
                 self._bt_session.recorder.damaged = True
             return
         raw_events = workeroutput.get("buckettrace_events")
@@ -381,7 +383,7 @@ def _start_session(config: Any, options: Any, *, worker: bool) -> None:
     session.start()
     setattr(config, _SESSION, session)
     if not worker:
-        atexit.register(_finish, config)
+        atexit.register(_finish, config, at_exit=True)
 
 
 def _finish_if_never_configured(config: Any) -> None:
@@ -426,7 +428,14 @@ def pytest_configure(config: Any) -> None:
 
 
 def _pytest_is_the_program() -> bool:
-    """False when a script or another tool called ``pytest.main()`` and goes on afterwards."""
+    """False when a script, a test, or another tool called ``pytest.main()`` and goes on afterwards."""
+    runs = 0
+    frame = sys._getframe()
+    while frame.f_back is not None:
+        frame = frame.f_back
+        runs += frame.f_code.co_name == "main" and frame.f_globals.get("__name__") == "_pytest.config"
+    if runs > 1:
+        return False  # A test of another pytest session called it
     main = sys.modules.get("__main__")
     spec = getattr(main, "__spec__", None)
     name = os.path.basename(sys.argv[0] if sys.argv else "").lower().removesuffix(".exe")
@@ -451,22 +460,52 @@ def pytest_unconfigure(config: Any) -> None:
         _finish(config)
 
 
-def _finish(config: Any) -> None:
+def _finish(config: Any, at_exit: bool = False) -> None:
     bt_session: GuardSession | None = getattr(config, _SESSION, None)
     if bt_session is not None:
         setattr(config, _SESSION, None)
-        _correct_report(config, bt_session.stop())
+        fails_now = _correct_report(config, bt_session.stop())
+        if fails_now and at_exit and _pytest_is_the_program():
+            sys.stderr = _FailingAtExit(sys.stderr)  # type: ignore[assignment]
 
 
-def _correct_report(config: Any, now: TraceReport) -> None:
-    """Rewrite the report when something happened after the last one."""
+class _FailingAtExit:
+    """Stands in for ``sys.stderr`` and makes Python end with exit code 120 instead of 0.
+
+    When ``atexit`` handlers run, pytest has handed over its exit code. Python changes it only if it cannot
+    flush its streams. ``os._exit`` would skip what other handlers still have to do, such as saving data.
+    """
+
+    closed = False
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def flush(self) -> None:
+        if self._stream is not None:
+            self._stream.flush()
+        if sys.is_finalizing():
+            raise OSError("a rule was broken after the last test")
+
+
+def _correct_report(config: Any, now: TraceReport) -> bool:
+    """Rewrite the report when something happened after the last one. True when the session fails only now."""
     before: TraceReport | None = getattr(config, "_buckettrace_report", None)
     if before is None:
-        return
+        return False
     now.child_exit_code = before.child_exit_code
     late = len(now.events) - len(before.events)
-    if not late and now.unseen == before.unseen and now.uncounted_clients == before.uncounted_clients:
-        return
+    if (
+        not late
+        and now.unseen == before.unseen
+        and now.uncounted_clients == before.uncounted_clients
+        and now.instrumented == before.instrumented
+        and now.acknowledged_untraced == before.acknowledged_untraced
+    ):
+        return False
     config._buckettrace_report = now
     _write_outputs(config, now)
     print(
@@ -477,16 +516,19 @@ def _correct_report(config: Any, now: TraceReport) -> None:
     session = getattr(config, "_buckettrace_pytest_session", None)
     if session is not None and session.exitstatus == 0 and _should_fail(config, now):
         session.exitstatus = 1
+        return True
+    return False
 
 
 def _should_fail(config: Any, report: TraceReport) -> bool:
     allow_blocked = bool(config.getoption("--buckettrace-allow-blocked-in-tests", default=False))
     fail_on_audit = bool(config.getoption("--buckettrace-fail-on-audit", default=False))
     return bool(
-        report.budget_violations
+        not report.instrumented
+        or report.budget_violations
         or report.write_guard_unproven
         or (report.blocked_calls > 0 and not allow_blocked)
-        or (report.would_block_calls > 0 and fail_on_audit)
+        or (fail_on_audit and (report.would_block_calls > 0 or report.audit_unproven))
     )
 
 
@@ -520,19 +562,20 @@ def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
     config._buckettrace_report = report
     config._buckettrace_pytest_session = session
 
-    # Under pytest-xdist, send raw events and gaps to the controller.
+    # Under pytest-xdist, send raw events and gaps to the controller, which applies --allow-untraced itself.
     if _is_xdist_worker(config):
         workeroutput = getattr(config, "workeroutput", None)
         if isinstance(workeroutput, dict):
             workeroutput["buckettrace_events"] = [e.to_dict() for e in report.events]
-            # Unfiltered names: the controller applies --allow-untraced itself
-            accepted = list(report.acknowledged_untraced)
-            workeroutput["buckettrace_native_modules"] = list(report.unmonitored_native_modules) + [
-                n for n in accepted if n not in report.program_callers
-            ]
-            workeroutput["buckettrace_programs"] = dict(report.program_callers)
+            accepted = report.acknowledged_untraced
+            workeroutput["buckettrace_native_modules"] = [
+                *report.unmonitored_native_modules, *(n for n in accepted if is_native_client(n))
+            ]  # fmt: skip
+            workeroutput["buckettrace_programs"] = {
+                **report.program_callers, **{n: "" for n in accepted if not is_native_client(n)}
+            }  # fmt: skip
             workeroutput["buckettrace_uncounted"] = list(report.uncounted_clients)
-            workeroutput["buckettrace_damaged"] = not report.instrumented
+            workeroutput["buckettrace_damaged"] = report.damaged
         return
 
     _write_outputs(config, report)
@@ -561,6 +604,10 @@ def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: Any)
         terminalreporter.write_line(f"BUDGET VIOLATION: {violation.message}")
     for note in coverage_notes(report):
         terminalreporter.write_line(f"PARTIAL COVERAGE: {note}")
+    if report.damaged:
+        terminalreporter.write_line(
+            "Session failed: a trace is damaged, or a pytest-xdist worker ended without reporting its calls."
+        )
     if report.write_guard_unproven:
         hint = allow_hint(report.unseen).replace("--allow-untraced", "--buckettrace-allow-untraced")
         terminalreporter.write_line(

@@ -10,6 +10,7 @@ import functools
 import gc
 import inspect
 import os
+import signal
 import sys
 import threading
 import time
@@ -20,7 +21,8 @@ from dataclasses import replace
 from typing import Any, Protocol
 
 from buckettrace import processes
-from buckettrace.children import CHILD_GUARDS
+from buckettrace.children import CHILD_GUARDS, IGNORES_CASE
+from buckettrace.journal import is_running
 
 NoteClient = Callable[[str], None]
 
@@ -40,6 +42,13 @@ _CREDENTIAL_MODULES = frozenset(
 
 # Set while ``Popen`` runs, which may itself call ``os.posix_spawn``: that is one start, not two
 _IN_POPEN = threading.local()
+
+# With these a program ends another one. SIGUSR1, SIGSTOP, or 0 mean something else.
+_FATAL_SIGNALS = frozenset(
+    getattr(signal, name)
+    for name in ("SIGKILL", "SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT", "SIGABRT")
+    if hasattr(signal, name)
+)
 
 
 @contextmanager
@@ -77,7 +86,7 @@ class OpenClients:
 
 
 def is_storage_channel(target: Any) -> bool:
-    name = target.decode("utf-8", "replace") if isinstance(target, bytes) else str(target)
+    name = (target.decode("utf-8", "replace") if isinstance(target, bytes) else str(target)).lower()
     return "storage" in name and "googleapis.com" in name
 
 
@@ -179,7 +188,8 @@ def find_open_clients(note: Callable[[str, Any], None]) -> None:
 def _text_env(env: Any) -> dict[str, str] | None:
     if env is None:
         return None
-    return {os.fsdecode(k): os.fsdecode(v) for k, v in dict(env).items()}
+    text = {os.fsdecode(k): os.fsdecode(v) for k, v in dict(env).items()}
+    return {k.upper(): v for k, v in text.items()} if IGNORES_CASE else text
 
 
 def _text_path(path: Any) -> str | None:
@@ -188,17 +198,23 @@ def _text_path(path: Any) -> str | None:
 
 def _with_env_check(launch: processes.Launch, env: Any) -> processes.Launch:
     """Name Python that starts without the hook variables, such as after ``os.environ.clear()``."""
-    if not launch.is_python or processes.env_carries_hooks(_text_env(env)):
-        return launch
-    return replace(
-        launch,
-        gaps=(*launch.gaps, "python (hooks switched off)"),
-        expect_label="",
-        is_python=False,
-        maybe=(),
-        program="",
-        behind=(),
-    )
+    text_env = _text_env(env)
+    if launch.is_python and not processes.env_carries_hooks(text_env):
+        return replace(
+            launch,
+            gaps=(*launch.gaps, "python (hooks switched off)"),
+            expect_label="",
+            is_python=False,
+            maybe=(),
+            program="",
+            behind=(),
+        )
+    if not launch.inert and processes.is_proxied() and not processes.env_carries_proxy(text_env):
+        return replace(
+            launch,
+            gaps=(*launch.gaps, "child (clears hook variables)"),
+        )
+    return launch
 
 
 def _is_housekeeping() -> bool:
@@ -229,9 +245,11 @@ def _watch_ending(
 
     @functools.wraps(orig)
     def end(*args: Any, **kwargs: Any) -> Any:
+        pid = pid_of(*args, **kwargs) if active() else 0
+        was_alive = is_running(pid)
         result = orig(*args, **kwargs)
-        if active():
-            ended(pid_of(*args, **kwargs))
+        if was_alive:
+            ended(pid)
         return result
 
     setattr(owner, name, end)
@@ -312,34 +330,87 @@ def patch_multiprocessing(
 
 
 def workers_already_running() -> bool:
-    """True when a worker pool exists that knows nothing about a guard that starts now."""
-    for name in ("multiprocessing", "multiprocess"):
+    """True when a worker pool or subinterpreter exists that knows nothing about a guard that starts now."""
+    for name in ("multiprocessing", "multiprocess", "billiard"):
         module = sys.modules.get(name)
         if module is not None and f"{name}.process" in sys.modules and module.active_children():
             return True
-    return False
+    for name in ("loky.reusable_executor", "joblib.externals.loky.reusable_executor"):
+        executor = getattr(sys.modules.get(name), "_reusable_executor", None)
+        if getattr(executor, "_processes", None):
+            return True
+    interpreters = getattr(sys.modules.get("_interpreters"), "list_all", list)
+    return len(interpreters()) > 1
+
+
+def _start_from_loop(
+    call: Callable[..., Any], target: Any, through_shell: bool, args: Any, kwargs: dict[str, Any]
+) -> tuple[processes.Launch, Any]:
+    """Look at a program that an event loop is about to start, and give it the hooks."""
+    launch = processes.inspect_popen(
+        target,
+        through_shell=through_shell,
+        executable=kwargs.get("executable"),
+        env=_text_env(kwargs.get("env")),
+        cwd=_text_path(kwargs.get("cwd")),
+    )
+    if launch.gaps and _is_housekeeping():
+        launch = processes.Launch()
+    if not launch.inert:
+        env = CHILD_GUARDS.child_env(kwargs.get("env"))
+        if env is not None:
+            kwargs["env"] = env
+    return (_with_env_check(launch, kwargs.get("env")), call(*args, **kwargs))
+
+
+def patch_loop_subprocess(
+    loop_cls: Any, active: Callable[[], bool], note: NoteLaunch, watch: Callable[[Any], None]
+) -> None:
+    """uvloop starts programs in C. With asyncio's own loop, the ``subprocess`` hook does the work."""
+
+    def wrap(name: str, through_shell: bool) -> None:
+        orig = getattr(loop_cls, name, None)
+        if orig is None or getattr(orig, "_buckettrace_hook", False):
+            return
+
+        @functools.wraps(orig)
+        async def start(self: Any, protocol_factory: Any, *args: Any, **kwargs: Any) -> Any:
+            if not active():
+                return await orig(self, protocol_factory, *args, **kwargs)
+            target = (args[0] if args else kwargs.get("cmd", "")) if through_shell else args
+            launch, started = _start_from_loop(
+                orig, target, through_shell, (self, protocol_factory, *args), kwargs
+            )
+            transport, protocol = await started
+            note(launch, transport.get_pid())
+            if not launch.inert:
+                watch(transport)
+            return (transport, protocol)
+
+        start._buckettrace_hook = True  # type: ignore[attr-defined]
+        setattr(loop_cls, name, start)
+
+    wrap("subprocess_exec", False)
+    wrap("subprocess_shell", True)
 
 
 def patch_asyncio_subprocess(module: Any, active: Callable[[], bool], note: NoteLaunch) -> None:
-    """uvloop starts programs in C. With asyncio's own loop, the ``subprocess`` hook does the work."""
+    """The same for a loop written in C or Rust whose class allows no hooks."""
 
-    def wrap(name: str, look: Callable[..., processes.Launch]) -> None:
+    def wrap(name: str, through_shell: bool) -> None:
         orig = getattr(module, name)
 
         @functools.wraps(orig)
         async def create(*args: Any, **kwargs: Any) -> Any:
             loop = type(sys.modules["asyncio.events"].get_running_loop())
-            if not active() or not loop.__module__.startswith(("uvloop", "winloop", "rloop")):
+            is_native = any(base.__module__.startswith(("uvloop", "winloop", "rloop")) for base in loop.__mro__)
+            method = getattr(loop, "subprocess_shell" if through_shell else "subprocess_exec", None)
+            if not active() or not is_native or getattr(method, "_buckettrace_hook", False):
                 return await orig(*args, **kwargs)
-            launch = look(args, _text_env(kwargs.get("env")), _text_path(kwargs.get("cwd")))
-            if launch.gaps and _is_housekeeping():
-                launch = processes.Launch()
-            if not launch.inert:
-                env = CHILD_GUARDS.child_env(kwargs.get("env"))
-                if env is not None:
-                    kwargs["env"] = env
-            process = await orig(*args, **kwargs)
-            note(_with_env_check(launch, kwargs.get("env")), process.pid)
+            target = (args[0] if args else kwargs.get("cmd", "")) if through_shell else args
+            launch, started = _start_from_loop(orig, target, through_shell, args, kwargs)
+            process = await started
+            note(launch, process.pid)
             return process
 
         setattr(module, name, create)
@@ -347,22 +418,12 @@ def patch_asyncio_subprocess(module: Any, active: Callable[[], bool], note: Note
         if package is not None and getattr(package, name, None) is orig:
             setattr(package, name, create)
 
-    wrap(
-        "create_subprocess_exec",
-        lambda args, env, cwd: processes.inspect_popen(
-            args, through_shell=False, executable=None, env=env, cwd=cwd
-        ),
-    )
-    wrap(
-        "create_subprocess_shell",
-        lambda args, env, cwd: processes.inspect_popen(
-            args[0], through_shell=True, executable=None, env=env, cwd=cwd
-        ),
-    )
+    wrap("create_subprocess_exec", False)
+    wrap("create_subprocess_shell", True)
 
 
 def patch_interpreters(active: Callable[[], bool], note: NoteLaunch) -> None:
-    """Subinterpreters (Python 3.14) get hooks only when they were there at start-up, as under `run`."""
+    """Subinterpreters (Python 3.14) get hooks only when bootstrap & env vars are intact."""
     module = sys.modules.get("_interpreters")
     orig = getattr(module, "create", None)
     if orig is None or hasattr(orig, "__wrapped__"):
@@ -370,8 +431,12 @@ def patch_interpreters(active: Callable[[], bool], note: NoteLaunch) -> None:
 
     @functools.wraps(orig)
     def create(*args: Any, **kwargs: Any) -> Any:
-        interpreter = orig(*args, **kwargs)
-        if active() and processes.BOOTSTRAP_DIR not in sys.path:
+        if not active():
+            return orig(*args, **kwargs)
+        with CHILD_GUARDS.hooked_environ():
+            unhooked = processes.BOOTSTRAP_DIR not in sys.path or not processes.env_carries_hooks(None)
+            interpreter = orig(*args, **kwargs)
+        if unhooked:
             note(processes.Launch(gaps=("subinterpreter",)), None)
         return interpreter
 
@@ -423,28 +488,31 @@ def patch_os(active: Callable[[], bool], note: NoteLaunch, ended: Callable[[int]
     def execv(orig: Any, path: Any, argv: Any) -> Any:
         if nothing_to_run(path):
             return orig(path, argv)
-        launch, env = with_env(program(path, argv, None), None)
+        argv_list = list(argv) if not isinstance(argv, (list, tuple)) else argv
+        launch, env = with_env(program(path, argv_list, None), None)
         note_exec(launch)
-        return orig(path, argv) if env is None else orig_execve(path, argv, env)
+        return orig(path, argv_list) if env is None else orig_execve(path, argv_list, env)
 
     def execve(orig: Any, path: Any, argv: Any, env: Any) -> Any:
         if nothing_to_run(path):
             return orig(path, argv, env)
-        launch, env = with_env(program(path, argv, env), env)
+        argv_list = list(argv) if not isinstance(argv, (list, tuple)) else argv
+        launch, env = with_env(program(path, argv_list, env), env)
         note_exec(launch)
-        return orig(path, argv, env)
+        return orig(path, argv_list, env)
 
     def posix_spawn(orig: Any, path: Any, argv: Any, env: Any, **kwargs: Any) -> Any:
         if getattr(_IN_POPEN, "now", False):
             return orig(path, argv, env, **kwargs)
-        launch, env = with_env(program(path, argv, env), env)
-        pid = orig(path, argv, env, **kwargs)
+        argv_list = list(argv) if not isinstance(argv, (list, tuple)) else argv
+        launch, env = with_env(program(path, argv_list, env), env)
+        pid = orig(path, argv_list, env, **kwargs)
         note(launch, pid)
         return pid
 
     if os.name != "nt":  # On POSIX the whole standard library ends processes through these two
-        _watch_ending(os, "kill", lambda pid, sig: abs(pid) if sig else 0, active, ended)
-        _watch_ending(os, "killpg", lambda pgid, sig: pgid if sig else 0, active, ended)
+        _watch_ending(os, "kill", lambda pid, sig: abs(pid) if sig in _FATAL_SIGNALS else 0, active, ended)
+        _watch_ending(os, "killpg", lambda pgid, sig: pgid if sig in _FATAL_SIGNALS else 0, active, ended)
     orig_execve = os.execve
     wrap("system", system)
     wrap("execv", execv)
@@ -454,16 +522,18 @@ def patch_os(active: Callable[[], bool], note: NoteLaunch, ended: Callable[[int]
     if os.name == "nt":
 
         def spawnv(orig: Any, mode: Any, path: Any, argv: Any) -> Any:
-            launch = program(path, argv, None)
+            argv_list = list(argv) if not isinstance(argv, (list, tuple)) else argv
+            launch = program(path, argv_list, None)
             with CHILD_GUARDS.hooked_environ():
                 launch = _with_env_check(launch, None)
-                result = orig(mode, path, argv)
+                result = orig(mode, path, argv_list)
             note(launch, None)
             return result
 
         def spawnve(orig: Any, mode: Any, path: Any, argv: Any, env: Any) -> Any:
-            launch, env = with_env(program(path, argv, env), env)
-            result = orig(mode, path, argv, env)
+            argv_list = list(argv) if not isinstance(argv, (list, tuple)) else argv
+            launch, env = with_env(program(path, argv_list, env), env)
+            result = orig(mode, path, argv_list, env)
             note(launch, None)
             return result
 

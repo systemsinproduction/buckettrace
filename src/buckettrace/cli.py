@@ -35,9 +35,10 @@ from buckettrace.journal import (
     CollectedTraces,
     StartedChild,
     collect_traces,
+    named_programs,
     still_running,
 )
-from buckettrace.models import StorageEvent, TraceReport, atomic_write_text
+from buckettrace.models import StorageEvent, TraceReport, atomic_write_text, is_native_client
 from buckettrace.policy import (
     BudgetConfig,
     PolicyConfig,
@@ -182,11 +183,11 @@ def _merge_policy(args: argparse.Namespace) -> PolicyConfig:
 _WHY_NOT = {
     "flag": (
         "Error: wrapped Python invocation uses -I, -E, or -S, which disables PYTHONPATH/sitecustomize "
-        "and would silently bypass buckettrace hooks. Remove the flag or use --proxy-upstream."
+        "and would silently bypass buckettrace hooks. Remove the isolation flag."
     ),
     "variables": (
-        "Error: this command replaces PYTHONPATH or clears the environment, which would silently bypass "
-        "buckettrace hooks. Set the variable in front of buckettrace instead, as in "
+        "Error: this command replaces PYTHONPATH or another variable that buckettrace needs, or clears the "
+        "environment, which would silently bypass its hooks. Set the variable in front of buckettrace, as in "
         "`PYTHONPATH=src buckettrace run -- python job.py`, or keep the old value: PYTHONPATH=src:$PYTHONPATH."
     ),
 }
@@ -248,7 +249,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
-    reason = "" if args.proxy_upstream else lost_hooks(cmd)
+    reason = lost_hooks(cmd, proxied=bool(args.proxy_upstream))
     if reason:
         print(_WHY_NOT[reason], file=sys.stderr)
         return 2
@@ -316,9 +317,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         elapsed = max(0.0, time.monotonic() - started)
         own = CollectedTraces()
         if launch.expect_label:
-            own.expected.append(StartedChild(proc.pid, launch.expect_label, "the command itself"))
-        own.named.extend((n, "the command itself") for n in launch.maybe if n != launch.expect_label)
-        own.behind.extend((n, "the command itself", sure) for n, sure in launch.behind)
+            child = StartedChild(
+                proc.pid, launch.expect_label, "the command itself", program=launch.program
+            )
+            own.expected.append(child)
+        own.named.extend(named_programs(launch, "the command itself", proc.pid))
+        if ended < 0:  # A shell that a signal ended did not get to its last command
+            for program in own.named:
+                program.ended = time.time()
         left_running = still_running(collect_traces(trace_dir, own=own), patience=1.0)
         traces = collect_traces(trace_dir, own=own, patience=0.0)
     finally:
@@ -344,7 +350,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
 
     # An inert command such as `echo` is no evidence of enforcement, but no gap either
-    instrumented = not traces.errors and (bool(traces.processes) or proxy is not None)
+    is_damaged = bool(traces.errors)
+    instrumented = not is_damaged and (bool(traces.processes) or proxy is not None)
     report = analyze_events(
         events,
         policy=policy,
@@ -353,6 +360,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         child_exit_code=child_rc,
         tool_version=__version__,
         instrumented=instrumented,
+        damaged=is_damaged,
         unmonitored_native_modules=traces.native_modules,
         unmonitored_programs=programs,
         uncounted_clients=traces.uncounted,
@@ -363,7 +371,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     if not args.quiet:
         # Standard output belongs to the command, whose output may go into a file or a pipe
-        print(render_terminal_summary(report), file=sys.stderr)
+        print(render_terminal_summary(report, stream=sys.stderr), file=sys.stderr)
 
     if args.json_stdout:
         _print_json(report)
@@ -384,7 +392,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         end_like(ended)  # Does not come back, except on Windows
     if traces.errors:
         return 2
-    if report.write_guard_unproven:
+    if report.write_guard_unproven or (args.fail_on_audit and report.audit_unproven):
         print(
             "buckettrace: exit 2, because write rules are on and something ran outside them. "
             f"If it is safe, name it: {allow_hint(report.unseen)}",
@@ -405,11 +413,25 @@ def _cmd_report(args: argparse.Namespace) -> int:
         return 2
     try:
         raw = json.loads(in_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("trace JSON must be a JSON object")
         _check_positive_int(args.runs_per_month, "--runs-per-month")
         _check_positive_int(args.workers, "--workers")
-        events = [StorageEvent.from_dict(e) for e in (raw.get("events") or [])]
+        rec_raw: Any = raw.get("receipt") or {}
+        if not isinstance(rec_raw, dict):
+            raise ValueError("trace receipt must be a JSON object")
+        version = rec_raw.get("schema_version") if rec_raw else RECEIPT_SCHEMA_VERSION
+        names_programs = all("unmonitored_programs" in part for part in (raw, rec_raw) if part)
+        if type(version) is not int or version != RECEIPT_SCHEMA_VERSION or not names_programs:
+            raise ValueError(
+                "this trace was written by buckettrace 0.1.0 or is not complete, so nothing can be proved "
+                f"with it. Run the command again with {__version__}"
+            )
+        if not isinstance(raw.get("events"), list):
+            raise ValueError("trace JSON must include an 'events' list")
+        events = [StorageEvent.from_dict(e) for e in raw["events"]]
         cost_raw = raw.get("cost") or {}
-        pol_extra = raw.get("policy") if isinstance(raw.get("policy"), dict) else {}
+        pol_extra: Any = raw.get("policy") if isinstance(raw.get("policy"), dict) else {}
         budgets_raw = pol_extra.get("budgets") if isinstance(pol_extra.get("budgets"), dict) else {}
         budgets = BudgetConfig(
             max_list=budgets_raw.get("max_list"),
@@ -445,10 +467,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         for spec in getattr(args, "bucket_region", None) or []:
             bk, bv = parse_bucket_region_spec(spec)
             bucket_regions[bk] = bv
-        allow_native_raw = bool(pol_extra.get("allow_native_untraced", False))
-        allow_untraced_raw = pol_extra.get("allow_untraced") or []
         # Fail closed: trace JSON missing 'instrumented' (or receipt.instrumented=False) must NOT claim True
-        rec_raw = raw.get("receipt") if isinstance(raw.get("receipt"), dict) else {}
         top_inst = raw.get("instrumented")
         rec_inst = rec_raw.get("instrumented")
         instrumented_val = (
@@ -466,30 +485,31 @@ def _cmd_report(args: argparse.Namespace) -> int:
                 found.update(n.strip() for n in names if n.strip())
             return found
 
-        acknowledged = named("acknowledged_untraced")
-        vouched = {str(n).lower() for n in allow_untraced_raw}
         native_names = named("unmonitored_native_modules")
-        callers_raw = raw.get("program_callers") if isinstance(raw.get("program_callers"), dict) else {}
+        callers_raw: Any = raw.get("program_callers") if isinstance(raw.get("program_callers"), dict) else {}
         program_names = {
             n: str(callers_raw.get(n, "")) for n in named("unmonitored_programs")
         }
-        # Keep vouched-for names visible in the new receipt
-        for name in acknowledged:
-            if name.lower() in vouched:
-                program_names[name] = ""
-            else:
+        # The new receipt names those that the user vouched for as well
+        for name in named("acknowledged_untraced"):
+            if is_native_client(name):
                 native_names.add(name)
+            else:
+                program_names.setdefault(name, str(callers_raw.get(name, "")))
         uncounted_names = named("uncounted_clients")
-        proxy_upstream = str(raw.get("proxy_upstream") or "")
+        proxy_upstream = raw.get("proxy_upstream") or ""
+        in_receipt = rec_raw.get("proxy_upstream") or "" if rec_raw else proxy_upstream
+        if not isinstance(proxy_upstream, str) or in_receipt != proxy_upstream:
+            raise ValueError("proxy_upstream must be a string, and the same in the trace and in its receipt")
         policy = PolicyConfig(
             mode=str(raw.get("mode", "enforce")),
-            read_only=bool(raw.get("read_only", False)),
-            deny_write=list(raw.get("deny_write") or []),
-            allow_write=list(raw.get("allow_write") or []),
+            read_only=raw.get("read_only", False),
+            deny_write=raw.get("deny_write") or [],
+            allow_write=raw.get("allow_write") or [],
             compute_region=args.compute_region or str(raw.get("compute_region", "")),
             custom_hosts=[str(h) for h in custom_hosts_raw],
-            allow_native_untraced=allow_native_raw,
-            allow_untraced=[str(n) for n in allow_untraced_raw],
+            allow_native_untraced=pol_extra.get("allow_native_untraced", False),
+            allow_untraced=pol_extra.get("allow_untraced") or [],
             bucket_regions=bucket_regions,
             runs_per_month=(
                 args.runs_per_month
@@ -515,6 +535,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         tool_version=str(raw.get("tool_version", __version__)),
         generated_at=str(raw.get("generated_at", "")) or None,
         instrumented=instrumented_val,
+        damaged=raw.get("damaged", False) is not False,
         unmonitored_native_modules=native_names,
         unmonitored_programs=program_names,
         uncounted_clients=uncounted_names,
@@ -575,7 +596,11 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         print("INVALID: receipt must be a JSON object", file=sys.stderr)
         return 2
 
-    if data.get("schema_version") == 1:
+    sv = data.get("schema_version")
+    if isinstance(sv, bool) or not isinstance(sv, int):
+        print(f"INVALID: unsupported receipt schema_version: {sv!r}", file=sys.stderr)
+        return 2
+    if sv == 1:
         print(
             "FAILED: this receipt was written by buckettrace 0.1.0, which could report VERIFIED although "
             "a child process or pyarrow had written to a protected bucket. Run the command again with "
@@ -596,8 +621,7 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         print("INVALID: receipt generated_at must be a non-empty string", file=sys.stderr)
         return 2
 
-    sv = data.get("schema_version")
-    if isinstance(sv, bool) or sv != RECEIPT_SCHEMA_VERSION:
+    if sv != RECEIPT_SCHEMA_VERSION:
         print(f"INVALID: unsupported receipt schema_version: {sv!r}", file=sys.stderr)
         return 2
 
@@ -629,7 +653,7 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         if not isinstance(lv, list) or not all(isinstance(x, str) for x in lv):
             print(f"INVALID: receipt {list_field!r} must be a list of strings", file=sys.stderr)
             return 2
-    for name_field in name_lists:
+    for name_field in ("deny_write", "allow_write", *name_lists):
         if any(not x.strip() for x in data[name_field]):
             print(f"INVALID: receipt {name_field!r} entries must be non-empty strings", file=sys.stderr)
             return 2
@@ -666,6 +690,9 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
     verified_flag = data.get("verified_zero_protected_writes")
     protected_succeeded = data.get("protected_write_calls_succeeded")
     would_block = data.get("mutating_calls_would_block")
+    read_only_violated = bool(data["read_only"]) and (
+        data["mutating_calls_allowed"] > 0 or data["bytes_written_allowed"] > 0
+    )
 
     if (
         mode != "enforce"
@@ -676,6 +703,7 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         or verified_flag is not True
         or protected_succeeded != 0
         or would_block != 0
+        or read_only_violated
     ):
         partial_note = (
             f" PARTIAL COVERAGE (NATIVE ENGINE DETECTED: {', '.join(unmonitored_native)})."
@@ -684,6 +712,8 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         )
         if unmonitored_programs:
             partial_note += f" RAN OUTSIDE THE GUARD: {', '.join(unmonitored_programs)}."
+        if read_only_violated:
+            partial_note += " READ-ONLY GUARD INCONSISTENT WITH ALLOWED WRITES."
         print(
             f"FAILED: receipt checksum valid, but enforcement proof not satisfied.{partial_note} "
             f"(mode={mode!r}, instrumented={instrumented!r}, has_guard={has_guard!r}, "
@@ -691,6 +721,8 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
             f"unmonitored_programs={unmonitored_programs!r}, "
             f"verified_zero_protected_writes={verified_flag!r}, "
             f"protected_write_calls_succeeded={protected_succeeded!r}, "
+            f"mutating_calls_allowed={data['mutating_calls_allowed']!r}, "
+            f"bytes_written_allowed={data['bytes_written_allowed']!r}, "
             f"mutating_calls_would_block={would_block!r})",
             file=sys.stderr,
         )
@@ -708,6 +740,8 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
         print(f"Scope: traffic that native clients and other programs sent to {data['proxy_upstream']}.")
     if data["acknowledged_untraced"]:
         print(f"Not checked, accepted by the user: {', '.join(data['acknowledged_untraced'])}.")
+    if data["uncounted_clients"]:
+        print(f"Requests not counted (writes were still checked): {', '.join(data['uncounted_clients'])}.")
     return 0
 
 
@@ -798,7 +832,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-cost-usd", type=float, default=None, help="Fail if estimated per-run cost exceeds USD limit.")
     p_run.add_argument("--max-bytes-read", type=int, default=None, help="Fail if bytes read exceeds limit.")
     p_run.add_argument("--max-bytes-written", type=int, default=None, help="Fail if bytes written exceeds limit.")
-    p_run.add_argument("--fail-on-audit", action="store_true", help="Exit 2 in audit mode if any write would have been blocked.")
+    p_run.add_argument("--fail-on-audit", action="store_true", help="Exit 2 in audit mode if any write would have been blocked, or if something could not be checked.")
     p_run.add_argument("--json-out", default="", help="Write complete trace JSON report to file.")
     p_run.add_argument("--json-stdout", action="store_true", help="Print JSON report to stdout, after the command's own output.")
     p_run.add_argument("--markdown-out", default="", help="Write GitHub PR Markdown report to file.")

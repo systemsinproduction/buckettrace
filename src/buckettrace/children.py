@@ -21,9 +21,10 @@ from typing import Any
 
 from buckettrace.journal import FOLDER_PREFIX, is_running, lost_mark, read_traces
 from buckettrace.policy import PolicyConfig
-from buckettrace.processes import BOOTSTRAP_DIR, HOOK_ENV_VARS
+from buckettrace.processes import BOOTSTRAP_DIR, HOOK_ENV_VARS, PROXY_ENV_VARS
 
 PKG_PARENT = str(Path(__file__).resolve().parent.parent)
+IGNORES_CASE = os.name == "nt"  # `PythonPath` is the same variable as `PYTHONPATH`
 
 
 def parse_layers(config_path: str, trace_dir: str) -> list[dict[str, Any]]:
@@ -158,11 +159,24 @@ class _ChildGuards:
     def __init__(self) -> None:
         # The variables this process was started with, in case the program changes its environment
         self._handed_down: dict[str, str] = {}
+        self._handed_down_proxy: dict[str, str] = {}
         self._numbers = itertools.count(1)
         self._reset()
 
     def remember_inherited(self) -> None:
         self._handed_down = {k: os.environ[k] for k in HOOK_ENV_VARS if k in os.environ}
+        if os.environ.get("BUCKETTRACE_PROXY_URL"):
+            self._handed_down_proxy = {k: os.environ[k] for k in PROXY_ENV_VARS if k in os.environ}
+
+    def proxy_env(self) -> dict[str, str]:
+        """The variables that lead a client to the proxy of `buckettrace run`; empty when there is none."""
+        if self._handed_down_proxy:
+            return dict(self._handed_down_proxy)
+        if self._saved_proxy:
+            return dict(self._saved_proxy)
+        if os.environ.get("BUCKETTRACE_PROXY_URL"):
+            return {k: os.environ[k] for k in PROXY_ENV_VARS if k in os.environ}
+        return {}
 
     def hook_env(self) -> dict[str, str]:
         """The hook variables every child should get right now; empty when no guard is on."""
@@ -173,36 +187,53 @@ class _ChildGuards:
         return dict(self._handed_down)
 
     def child_env(self, env: Mapping[Any, Any] | None) -> dict[str, str] | None:
-        """Return the environment for a Python child with the hooks in it, or None to keep ``env``."""
-        hook = self.hook_env()
-        if not hook:
+        """Return the environment for a child with the hooks and the proxy in it, or None to keep ``env``."""
+        self.check_fork()
+        hook, proxy = self.hook_env(), self.proxy_env()
+        if not hook and not proxy:
             return None
         given = {os.fsdecode(k): os.fsdecode(v) for k, v in (os.environ if env is None else env).items()}
-        merged = dict(given)
-        if given.get("BUCKETTRACE_CONFIG") != hook["BUCKETTRACE_CONFIG"] and not _covers(given, hook):
-            merged.update(hook)
-        merged["PYTHONPATH"] = add_bootstrap(given.get("PYTHONPATH", ""))
+        if IGNORES_CASE:
+            ours = {*HOOK_ENV_VARS, *PROXY_ENV_VARS, "PYTHONPATH"}
+            given = {k.upper() if k.upper() in ours else k: v for k, v in given.items()}
+        # The program may have chosen another server on purpose. Then the report says so.
+        merged = {**proxy, **given}
+        if hook:
+            if given.get("BUCKETTRACE_CONFIG") != hook["BUCKETTRACE_CONFIG"] and not _covers(given, hook):
+                merged.update(hook)
+            merged.update({k: v for k, v in hook.items() if not merged.get(k)})
+            merged["PYTHONPATH"] = add_bootstrap(given.get("PYTHONPATH", ""))
         return None if merged == given else merged
 
     @contextmanager
     def hooked_environ(self) -> Iterator[None]:
-        """Repair this process's own environment while something starts a child from it."""
-        merged = self.child_env(None)
-        if merged is None:
-            yield
-            return
+        """Repair this process's own environment while something starts a child from it.
+
+        Other threads may start one in the meantime, so it stays like this until the last of them is done.
+        """
+        self.check_fork()
         with self._lock:
-            changed = {k: v for k, v in merged.items() if os.environ.get(k) != v}
-            before = {k: os.environ.get(k) for k in changed}
-            os.environ.update(changed)
-            try:
-                yield
-            finally:
-                for key, old in before.items():
-                    if old is None:
-                        os.environ.pop(key, None)
-                    else:
-                        os.environ[key] = old
+            for key, value in (self.child_env(None) or {}).items():
+                before = os.environ.get(key)
+                if before != value:
+                    os.environ[key] = value
+                    # When the program changes a variable again while a child starts, that is its new value
+                    self._repaired[key] = (before, value)
+            self._starting += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._starting -= 1
+                if not self._starting:
+                    for key, (before, value) in self._repaired.items():
+                        if os.environ.get(key) != value:
+                            continue
+                        if before is None:
+                            del os.environ[key]
+                        else:
+                            os.environ[key] = before
+                    self._repaired.clear()
 
     def _reset(self) -> None:
         self._lock = threading.RLock()
@@ -210,10 +241,13 @@ class _ChildGuards:
         self._own: list[tuple[str, dict[str, Any]]] = []
         self._inherited: list[dict[str, Any]] = []
         self._saved: dict[str, str | None] = {}
+        self._saved_proxy: dict[str, str] = {}
         self._set: dict[str, str] = {}
         self._root: Path | None = None
+        self._starting = 0  # How many threads are in ``hooked_environ``
+        self._repaired: dict[str, tuple[str | None, str]] = {}  # What stood in a variable, and what does now
 
-    def _check_fork(self) -> None:
+    def check_fork(self) -> None:
         if self._pid != os.getpid():
             if self._set:
                 self._handed_down = {k: self._set[k] for k in HOOK_ENV_VARS}
@@ -221,11 +255,13 @@ class _ChildGuards:
 
     def add(self, policy: PolicyConfig, *, kind: str) -> tuple[str, str]:
         """Register a guard; returns ``(guard id, trace directory)``."""
-        self._check_fork()
+        self.check_fork()
         with self._lock:
             if self._root is None:
                 self._inherited = inherited_layers()
                 self._saved = {k: os.environ.get(k) for k in (*HOOK_ENV_VARS, "PYTHONPATH")}
+                if not self._handed_down_proxy and os.environ.get("BUCKETTRACE_PROXY_URL"):
+                    self._saved_proxy = {k: os.environ[k] for k in PROXY_ENV_VARS if k in os.environ}
                 self._root = new_root_folder("guard")
             guard_id = f"g-{next(self._numbers)}"
             (self._root / guard_id).mkdir(mode=0o700)
@@ -237,7 +273,7 @@ class _ChildGuards:
             return (guard_id, trace_dir)
 
     def remove(self, guard_id: str) -> None:
-        self._check_fork()
+        self.check_fork()
         with self._lock:
             if not any(gid == guard_id for gid, _ in self._own):
                 return
@@ -279,11 +315,12 @@ class _ChildGuards:
         self._root = None
         self._set = {}
         self._saved = {}
+        self._saved_proxy = {}
         self._inherited = []
 
     def discard(self, trace_dir: str) -> None:
         """Delete a finished guard's traces, and the shared config once no guard needs it."""
-        self._check_fork()
+        self.check_fork()
         path = Path(trace_dir)
         with self._lock:
             delete_folder(path)

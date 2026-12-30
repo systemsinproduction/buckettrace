@@ -53,7 +53,7 @@ inputs:
     required: false
     default: ""
   fail-on-audit:
-    description: "Set to 'true' to exit 2 in audit mode if any write would have been blocked."
+    description: "Set to 'true' to exit 2 in audit mode if any write would have been blocked, or if something could not be checked."
     required: false
     default: "false"
   runs-per-month:
@@ -273,7 +273,7 @@ runs:
         if allow_native:
             args.append("--allow-native-untraced")
         for name in [x.strip() for x in os.environ["BT_ALLOW_UNTRACED"].split(",") if x.strip()]:
-            args += ["--allow-untraced", name]
+            args.append(f"--allow-untraced={name}")
         for pat in [x.strip() for x in os.environ["BT_DENY_WRITE"].split(",") if x.strip()]:
             args += ["--deny-write", pat]
         for pat in [x.strip() for x in os.environ["BT_ALLOW_WRITE"].split(",") if x.strip()]:
@@ -324,8 +324,12 @@ runs:
         json_path = Path(json_raw) if json_raw else None
         md_raw = os.environ["BT_MD_OUT"].strip()
         md_path = Path(md_raw) if md_raw else None
+        html_raw = os.environ["BT_HTML_OUT"].strip()
+        html_path = Path(html_raw) if html_raw else None
+        receipt_raw = os.environ["BT_RECEIPT_OUT"].strip()
+        receipt_path = Path(receipt_raw) if receipt_raw else None
         run_started = time.time()
-        for out_p in (json_path, md_path):
+        for out_p in (json_path, md_path, html_path, receipt_path):
             if out_p and out_p.exists():
                 try:
                     out_p.unlink()

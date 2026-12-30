@@ -73,7 +73,9 @@ def assess_coverage(
     open_native: list[str] = []
     open_programs: list[str] = []
     for name in _clean_names(native):
-        accepted = policy.allow_native_untraced or name.lower() in vouched
+        # A library whose hooks failed is no native engine: what it does was meant to be checked
+        native_engine = "(version not supported:" not in name
+        accepted = (policy.allow_native_untraced and native_engine) or name.lower() in vouched
         (acknowledged if accepted else open_native).append(name)
     for name in _clean_names(programs):
         (acknowledged if name.lower() in vouched else open_programs).append(name)
@@ -409,6 +411,7 @@ def analyze_events(
     tool_version: str,
     generated_at: str | None = None,
     instrumented: bool = True,
+    damaged: bool = False,
     unmonitored_native_modules: Sequence[str] | None = None,
     unmonitored_programs: Mapping[str, str] | None = None,
     uncounted_clients: Iterable[str] | None = None,
@@ -654,7 +657,16 @@ def analyze_events(
     )
     unseen = [*coverage.native, *coverage.programs, *coverage.uncounted]
     limits = [name for name, limit in policy.budgets.to_dict().items() if limit is not None]
-    if unseen and limits:
+    if damaged and limits:
+        budget_violations.append(
+            BudgetViolation(
+                metric="coverage",
+                actual=1.0,
+                limit=0.0,
+                message=f"{', '.join(limits)} cannot be checked: trace data was damaged or lost",
+            )
+        )
+    elif unseen and limits:
         # A budget that passes because calls were missed is worse than no budget
         budget_violations.append(
             BudgetViolation(
@@ -710,7 +722,8 @@ def analyze_events(
         budget_violations=budget_violations,
         receipt=receipt,
         events=events,
-        instrumented=bool(instrumented),
+        instrumented=bool(instrumented) and not bool(damaged),
+        damaged=bool(damaged),
         unmonitored_native_modules=list(coverage.native),
         unmonitored_programs=list(coverage.programs),
         acknowledged_untraced=list(coverage.acknowledged),
@@ -862,11 +875,13 @@ def diff_report_dicts(
             for name in (current.get(key) or [])
         }
     )
-    incomplete = (
-        f"The current trace misses calls made by {', '.join(missed)}, so real numbers are higher"
-        if missed
-        else ""
-    )
+    c_rec: Any = current.get("receipt") if isinstance(current.get("receipt"), dict) else {}
+    reasons = []
+    if missed:
+        reasons.append(f"The current trace misses calls made by {', '.join(missed)}, so real numbers are higher")
+    if current.get("instrumented") is not True or c_rec.get("instrumented") is False or current.get("damaged"):
+        reasons.append("The current trace is uninstrumented or damaged")
+    incomplete = "; ".join(reasons)
     if incomplete and (max_pct_increase is not None or max_cost_delta_usd is not None):
         regressions.append(f"{incomplete}; the limits cannot be checked")
 

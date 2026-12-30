@@ -24,6 +24,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests.test_hooks_and_proxy import _MockStorageServer
+
 NEEDED = (
     "boto3", "moto", "flask", "s3fs", "gcsfs", "pandas", "pyarrow", "google.cloud.storage", "aiohttp",
     "httpx", "httpx2", "httpcore", "tornado",
@@ -125,7 +127,8 @@ def test_pandas_write_to_protected_bucket_is_blocked(s3: Any, tmp_path: Path, wr
     assert _keys(client, "prod-lake") == []
     assert code == 2 and "BucketWriteBlockedError" in output
     assert data["status"] == "BLOCKED"
-    assert data["summary"]["blocked_calls"] == (3 if "partition_cols" in write else 1)
+    # pyarrow writes the partitions from several threads, and may give up after the first error
+    assert data["summary"]["blocked_calls"] in ({1, 2, 3} if "partition_cols" in write else {1})
     assert _callers(data) == {("job.py", 3)}
     assert data["receipt"]["verified_zero_protected_writes"] is True
 
@@ -1023,6 +1026,43 @@ if __name__ == '__main__':
     assert second["caller_file"].startswith("<library>/requests")  # It was "<string>", line 1
 
 
+def test_programs_that_uvloop_starts(s3: Any, tmp_path: Path) -> None:
+    """`anyio` asks the event loop itself, which gave the program no hooks, or ended it with an error."""
+    pytest.importorskip("uvloop")
+    url, _ = s3
+    for name in ("one", "two"):
+        (tmp_path / name).write_text("#!/bin/sh\n", encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    code = f"""
+import asyncio, sys, uvloop
+CHILD = "import sys; print('buckettrace' in sys.modules)"
+class Protocol(asyncio.SubprocessProtocol):
+    def __init__(self): self.out = b''; self.ended = asyncio.get_running_loop().create_future()
+    def pipe_data_received(self, fd, data): self.out += data
+    def process_exited(self): self.ended.set_result(None)
+async def by_loop(*command):
+    transport, protocol = await asyncio.get_running_loop().subprocess_exec(Protocol, *command)
+    await protocol.ended
+    transport.close()
+    return protocol.out
+async def by_asyncio(*command):
+    process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE)
+    return (await process.communicate())[0]
+async def by_shell(command):
+    process = await asyncio.create_subprocess_shell(command, stdout=asyncio.subprocess.PIPE)
+    return (await process.communicate())[0]
+async def main():
+    starts = [f(sys.executable, '-c', CHILD) for f in (by_loop, by_asyncio) * 2]
+    print({{(await start).strip() for start in starts}}, set(await asyncio.gather(
+        by_loop(sys.executable, '-c', CHILD), by_shell(f'{{sys.executable}} -c "{{CHILD}}"'))))
+    await asyncio.gather(by_loop({str(tmp_path / "one")!r}), by_asyncio({str(tmp_path / "two")!r}))
+uvloop.run(main())
+"""
+    _, output, data = _trace(tmp_path, url, code)
+    assert "{b'True'} {b'True\\n'}" in output
+    assert data["unmonitored_programs"] == ["one", "two"]
+
+
 def test_grpc_channel_of_gcsfs_is_no_gap() -> None:
     """gcsfs asks for the layout of a bucket over gRPC. Real clients and a real server, on this machine."""
     code = """
@@ -1050,3 +1090,98 @@ server.stop(0)
     pytest.importorskip("google.cloud.storage_control_v2")
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=60)
     assert proc.stdout.strip() == "[] ['grpc']", proc.stderr
+
+
+def test_a_write_from_inside_the_body_of_another_upload_is_checked(tmp_path: Path) -> None:
+    """Every pair of clients. httpcore's own connections were skipped below any other request of httpcore."""
+    code = """
+import asyncio, sys, http.client, httpcore, httpx, requests
+from buckettrace import BucketWriteBlockedError
+URL = sys.argv[1]
+def by_pool(url, body, headers):
+    with httpcore.ConnectionPool() as pool: pool.request('PUT', url, headers=headers, content=body)
+def by_connection(url, body, headers):
+    with httpcore.HTTPConnection(httpcore.URL(url).origin) as one: one.request('PUT', url, headers=headers, content=body)
+def by_async(url, body, headers):
+    async def chunks():
+        for chunk in body: yield chunk
+    async def put():
+        async with httpcore.AsyncConnectionPool() as pool:
+            await pool.request('PUT', url, headers=headers, content=body if type(body) is bytes else chunks())
+    asyncio.run(put())
+def by_requests(url, body, headers): requests.put(url, data=body, headers=headers)
+def by_httpx(url, body, headers): httpx.put(url, content=body, headers=headers)
+def by_http(url, body, headers):
+    address = httpx.URL(url)
+    one = http.client.HTTPConnection(address.host, address.port)
+    one.request('PUT', address.path, body, headers); one.getresponse().read(); one.close()
+clients = [by_pool, by_connection, by_async, by_httpx, by_requests, by_http]
+blocked = 0
+def body(inner):
+    global blocked
+    yield b'a'
+    try: inner(URL + '/prod-lake/x', b'b', {'Content-Length': '1'})
+    except BucketWriteBlockedError: blocked += 1
+    yield b'z'
+for outer in clients:
+    for inner in clients:
+        if (outer, inner) != (by_async, by_async):  # One event loop cannot run inside another
+            outer(f'{URL}/scratch/{outer.__name__}-{inner.__name__}', body(inner), {'Content-Length': '2'})
+print('blocked', blocked)
+"""
+    script, trace = tmp_path / "job.py", tmp_path / "trace.json"
+    script.write_text(code, encoding="utf-8")
+    with _MockStorageServer() as server:
+        run = [sys.executable, "-m", "buckettrace.cli", "run", "--deny-write", "s3://prod-*", "--json-out", str(trace)]
+        proc = subprocess.run(
+            [*run, "--custom-host", urlsplit(server.url).netloc, "--", sys.executable, str(script), server.url],
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        sent = [path for _, path, _ in server.received]
+    assert "blocked 35" in proc.stdout, proc.stderr
+    assert len(sent) == 35 and all(path.startswith("/scratch/") for path in sent)
+    events = json.loads(trace.read_text(encoding="utf-8"))["events"]
+    assert sorted(e["key"] for e in events if not e["blocked"]) == sorted(p.removeprefix("/scratch/") for p in sent)
+    assert sum(e["blocked"] for e in events) == 35
+
+
+def test_every_way_to_open_a_filesystem_of_pyarrow_is_guarded(s3: Any, tmp_path: Path) -> None:
+    url, client = s3
+    client.put_object(Bucket="scratch", Key="move/a", Body=b"1")
+    code = """
+import fsspec, os
+import pyarrow.fs as fs
+from buckettrace import BucketWriteBlockedError
+SERVER = os.environ['AWS_ENDPOINT_URL'].split('://')[1]
+URI = 's3://prod-lake/x?scheme=http&endpoint_override=' + SERVER
+def blocked(call):
+    try: call()
+    except BucketWriteBlockedError: return True
+    return False
+for name in ('FileSystem', 'S3FileSystem', 'LocalFileSystem', 'SubTreeFileSystem', 'PyFileSystem'):
+    opened, path = getattr(fs, name).from_uri(URI)
+    print(name, blocked(lambda: opened.open_output_stream(path).close()), isinstance(opened, fs.S3FileSystem))
+s3 = fs.S3FileSystem(endpoint_override=SERVER, scheme='http')
+print('dots', blocked(lambda: s3.open_output_stream('scratch/../prod-lake/x').close()))
+print('subtree', blocked(lambda: fs.SubTreeFileSystem('prod-lake', s3).open_output_stream('x').close()))
+print('move', blocked(lambda: s3.move('scratch/move/a', 'prod-lake/x')))
+s3.move('scratch/move/a', 'scratch/move/b')
+local = fs.PyFileSystem(fs.FSSpecHandler(fsspec.filesystem('memory')))
+with local.open_output_stream('/x') as out: out.write(b'1')
+print(type(fs.LocalFileSystem()).__name__, isinstance(local, fs.PyFileSystem), isinstance(local, fs.S3FileSystem))
+"""
+    _, output, data = _trace(tmp_path, url, code)
+    lines = output.splitlines()
+    for name in ("FileSystem", "S3FileSystem", "LocalFileSystem", "SubTreeFileSystem", "PyFileSystem"):
+        assert f"{name} True True" in lines, output
+    assert {"dots True", "subtree True", "move True", "LocalFileSystem True False"} <= set(lines), output
+    done = [(e["operation"], e["uri"]) for e in data["events"] if not e["blocked"]]
+    assert sorted(done) == [("COPY", "s3://scratch/move/b"), ("DELETE", "s3://scratch/move/a")]
+    assert _keys(client, "prod-lake") == [] and "move/b" in _keys(client, "scratch")
+
+
+def test_the_parts_of_pyarrow_below_the_hooks_are_named(s3: Any, tmp_path: Path) -> None:
+    status, _, data = _trace(tmp_path, s3[0], "import pyarrow._s3fs", "--read-only")
+    assert status == 2 and "pyarrow._s3fs" in data["unmonitored_native_modules"]
+    status, _, data = _trace(tmp_path, s3[0], "import pyarrow.parquet, pyarrow.dataset, pyarrow.csv", "--read-only")
+    assert status == 0 and data["unmonitored_native_modules"] == []

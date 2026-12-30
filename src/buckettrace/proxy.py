@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from buckettrace.hooks import TraceRecorder, _nested_hook_guard
 from buckettrace.models import BucketWriteBlockedError, StorageEvent, utc_now_iso
-from buckettrace.uri import parse_http_storage_request
+from buckettrace.uri import fold_header_pair, parse_http_storage_request
 
 _MAX_PROXY_BODY_BYTES = 5 * 1024**3  # 5 GiB, the most S3 and GCS XML accept in one request
 _BODY_MEMORY_BYTES = 8 * 1024 * 1024  # Larger bodies wait in a temporary file
@@ -54,6 +54,7 @@ _IPV4_ZERO_NET = ipaddress.IPv4Network("0.0.0.0/8")
 _NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
 _IPV4_COMPAT_NET = ipaddress.IPv6Network("::/96")
+_IPV4_TRANSLATED_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
 _NON_CANONICAL_NUMERIC_HOST_RE = re.compile(
     r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$", re.IGNORECASE
 )
@@ -68,6 +69,16 @@ def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         ip = ipaddress.IPv6Address(int(ip))
         if ip.ipv4_mapped is not None and _is_forbidden_ip(ip.ipv4_mapped):
             return True
+        if ip.sixtofour is not None and _is_forbidden_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            if _is_forbidden_ip(server_ip) or _is_forbidden_ip(client_ip):
+                return True
+        if ip in _IPV4_TRANSLATED_NET:
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if _is_forbidden_ip(embedded):
+                return True
         if ip in _NAT64_WELL_KNOWN_NET:
             embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
             if _is_forbidden_ip(embedded):
@@ -102,8 +113,8 @@ def _bracket_host(host: str) -> str:
     return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
-def _resolve_and_validate_upstream_ip(host: str, port: int) -> str:
-    """Resolve host and verify every returned IP is non-forbidden; return pinned IP string."""
+def _resolve_and_validate_upstream_ips(host: str, port: int) -> list[str]:
+    """Resolve host and verify every returned IP is non-forbidden; return deduplicated IP list."""
     norm_host = (host or "").strip().lower().rstrip(".")
     if not norm_host:
         raise ValueError("Proxy upstream missing hostname")
@@ -121,7 +132,7 @@ def _resolve_and_validate_upstream_ip(host: str, port: int) -> str:
     if ip_obj is not None:
         if _is_forbidden_ip(ip_obj):
             raise ValueError(f"Refusing to proxy to forbidden/metadata IP {norm_host!r}")
-        return str(ip_obj)
+        return [str(ip_obj)]
 
     if _NON_CANONICAL_NUMERIC_HOST_RE.match(norm_host):
         raise ValueError(f"Refusing non-canonical numeric upstream host {norm_host!r}")
@@ -144,11 +155,31 @@ def _resolve_and_validate_upstream_ip(host: str, port: int) -> str:
             raise ValueError(
                 f"Refusing upstream host {norm_host!r}: resolves to forbidden/metadata IP {resolved_ip}"
             )
-        validated.append(str(resolved_ip))
+        ip_s = str(resolved_ip)
+        if ip_s not in validated:
+            validated.append(ip_s)
 
     if not validated:
         raise ValueError(f"Refusing upstream host {norm_host!r}: no valid IP addresses resolved")
-    return validated[0]
+    return validated
+
+
+def _resolve_and_validate_upstream_ip(host: str, port: int) -> str:
+    """Resolve host and verify every returned IP is non-forbidden; return first pinned IP string."""
+    return _resolve_and_validate_upstream_ips(host, port)[0]
+
+
+def _connect_first_validated(host: str, port: int, timeout: Any) -> socket.socket:
+    ips = _resolve_and_validate_upstream_ips(host, port)
+    last_err: OSError | None = None
+    for pinned_ip in ips:
+        try:
+            return socket.create_connection((pinned_ip, port), timeout)
+        except OSError as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"Could not connect to proxy upstream {host}:{port}")
 
 
 def validate_upstream_url(upstream: str) -> tuple[str, str, int]:
@@ -164,7 +195,7 @@ def validate_upstream_url(upstream: str) -> tuple[str, str, int]:
     if not host:
         raise ValueError(f"Proxy upstream missing hostname: {upstream!r}")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    _resolve_and_validate_upstream_ip(host, port)
+    _resolve_and_validate_upstream_ips(host, port)
     if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
         raise ValueError(
             f"Proxy upstream URL must be a bare origin (no path/query/fragment), got {upstream!r}"
@@ -176,16 +207,14 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection that re-validates and connects directly to a pinned non-SSRF IP."""
 
     def connect(self) -> None:
-        pinned_ip = _resolve_and_validate_upstream_ip(self.host, self.port)
-        self.sock = socket.create_connection((pinned_ip, self.port), self.timeout)
+        self.sock = _connect_first_validated(self.host, self.port, self.timeout)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection that connects to a pinned validated IP while preserving TLS SNI/cert check."""
 
     def connect(self) -> None:
-        pinned_ip = _resolve_and_validate_upstream_ip(self.host, self.port)
-        raw_sock = socket.create_connection((pinned_ip, self.port), self.timeout)
+        raw_sock = _connect_first_validated(self.host, self.port, self.timeout)
         ctx = self._context if getattr(self, "_context", None) is not None else ssl.create_default_context()
         try:
             self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
@@ -464,15 +493,19 @@ class StorageEndpointProxy:
                     sample = spool.read(_BODY_SAMPLE_BYTES)
                     spool.seek(0)
 
-                    req_headers = {k: v for k, v in self.headers.items()}
+                    raw_headers_list = list(self.headers.items())
                     # Detect in-process Python hook deduplication nonce (constant-time) and strip before forwarding
                     already_traced = False
-                    if proxy.trace_nonce:
-                        for k, v in list(req_headers.items()):
-                            if k.lower() == "x-buckettrace-traced":
-                                if hmac.compare_digest(v.strip(), proxy.trace_nonce):
-                                    already_traced = True
-                                del req_headers[k]
+                    filtered_headers_list: list[tuple[str, str]] = []
+                    for k, v in raw_headers_list:
+                        if k.lower() == "x-buckettrace-traced":
+                            if proxy.trace_nonce and hmac.compare_digest(v.strip(), proxy.trace_nonce):
+                                already_traced = True
+                            continue
+                        filtered_headers_list.append((k, v))
+                    req_headers: dict[str, str] = {}
+                    for k, v in filtered_headers_list:
+                        fold_header_pair(req_headers, k, v)
 
                     up_host_bracketed = _bracket_host(proxy.upstream_host)
                     target_url = f"{proxy.upstream_scheme}://{up_host_bracketed}:{proxy.upstream_port}{req_path}"
@@ -540,11 +573,11 @@ class StorageEndpointProxy:
                             return
 
                     started = time.monotonic()
-                    fwd_headers = {
-                        k: v
-                        for k, v in req_headers.items()
+                    fwd_header_pairs = [
+                        (k, v)
+                        for k, v in filtered_headers_list
                         if k.lower() not in _HOP_BY_HOP and k.lower() not in {"host", "content-length"}
-                    }
+                    ]
                     default_port = 443 if proxy.upstream_scheme == "https" else 80
                     upstream_netloc = (
                         up_host_bracketed
@@ -554,9 +587,9 @@ class StorageEndpointProxy:
                     # The client signed the address it connected to. Changing a signed Host makes MinIO
                     # and every other server that checks signatures answer SignatureDoesNotMatch.
                     keep_host = bool(host_vals) and _host_is_signed(req_headers, req_path)
-                    fwd_headers["Host"] = host_vals[0] if keep_host else upstream_netloc
-                    if body_len:
-                        fwd_headers["Content-Length"] = str(body_len)
+                    fwd_header_pairs.insert(0, ("Host", host_vals[0] if keep_host else upstream_netloc))
+                    if body_len or method in {"PUT", "POST", "PATCH"}:
+                        fwd_header_pairs.append(("Content-Length", str(body_len)))
 
                     conn_cls = (
                         _PinnedHTTPSConnection
@@ -571,9 +604,12 @@ class StorageEndpointProxy:
                     err_msg = ""
                     try:
                         with _nested_hook_guard():
-                            conn.request(
-                                method, req_path, body=spool if body_len else None, headers=fwd_headers
-                            )
+                            conn.putrequest(method, req_path, skip_host=True, skip_accept_encoding=True)
+                            for hk, hv in fwd_header_pairs:
+                                conn.putheader(hk, hv)
+                            conn.endheaders()
+                            if body_len:
+                                conn.send(spool)
                             resp = conn.getresponse()
                             status_code = resp.status
                             resp_headers_list = [

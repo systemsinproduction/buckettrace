@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-import select
+import selectors
 import signal
 import subprocess  # nosec B404
 import sys
@@ -33,6 +33,10 @@ for number in signals:
     signal.signal(number, lambda *_: None)
 signal.set_wakeup_fd(1, warn_on_full_buffer=False)
 signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+try:
+    os.write(1, bytes(1))
+except OSError:
+    pass  # Buckettrace has already gone
 command = 0
 while message := os.read(0, 64):
     command = int(message.split()[-1])
@@ -95,17 +99,31 @@ class GroupWatch:
 
     def group_got(self, signum: int) -> bool:
         """True when the command has received this signal too."""
-        if self._helper is None:
-            return signal.Signals(signum).name in _FROM_KEYBOARD and _in_foreground()
-        select.select([self._reports], [], [], 0.25)
-        now = time.monotonic()
-        try:
-            for seen in os.read(self._reports, 64):
-                self._last_seen[seen] = now
-        except BlockingIOError:
-            pass  # Nothing there, or a second signal has interrupted this and read it
+        start = time.monotonic()
         # `timeout` signals its child and then the whole group, which is still one request
-        return now - self._last_seen.get(signum, float("-inf")) < 0.3
+        while time.monotonic() - self._last_seen.get(signum, float("-inf")) > 0.3:
+            # The helper says 0 when it is ready, and before that what has come while it was starting
+            patience = 0.25 if 0 in self._last_seen else 2.0
+            left = start + patience - time.monotonic()
+            if self._helper is None or (left > 0 and not self._listen(left)):
+                return signal.Signals(signum).name in _FROM_KEYBOARD and _in_foreground()
+            if left <= 0:
+                return False
+        return True
+
+    def _listen(self, patience: float) -> bool:
+        """Take in what the helper has to say. False when it has ended."""
+        with selectors.DefaultSelector() as selector:
+            selector.register(self._reports, selectors.EVENT_READ)
+            selector.select(patience)
+        try:
+            said = os.read(self._reports, 64)
+        except BlockingIOError:
+            return True  # Nothing, or a second signal has interrupted this and read it
+        now = time.monotonic()
+        for number in said:  # Of a signal, or 0 once it is ready for them
+            self._last_seen[number] = now
+        return said != b""
 
     def close(self) -> None:
         for fd in (self._stop, self._reports):
@@ -153,6 +171,10 @@ def wait_for(proc: subprocess.Popen[bytes], watch: GroupWatch) -> int:
                 continue  # The command decides what Ctrl-C means
     except BaseException:
         proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.poll()
         raise
     finally:
         watch.command_is(0)

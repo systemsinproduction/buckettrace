@@ -101,12 +101,14 @@ _GIT_COMMAND_OPTIONS = {
     "grep": _CommandOptions(("--open-files-in-pager",), "O", "ABCefm", next_word=False),
     "ls-remote": _CommandOptions(("--exec", "--upload-pack")),
     "pull": _CommandOptions(("--upload-pack",)),
+    "push": _CommandOptions(("--receive-pack", "--exec")),
     "rebase": _CommandOptions(("--exec",), "x", "CXs"),
 }
 # Settings for `git -c name=command`
 _GIT_COMMAND_SETTING_RE = re.compile(
-    r"(?:core\.(?:askpass|editor|fsmonitor|gitproxy|pager|sshcommand)|sequence\.editor|diff\.external|pager\..*"
-    r"|.*\.(?:clean|cmd|command|driver|helper|process|program|smudge|textconv|uploadpack|vcs)|alias\..*)",
+    r"(?:core\.(?:askpass|editor|fsmonitor|gitproxy|hookspath|pager|sshcommand)|sequence\.editor|diff\.external"
+    r"|pager\..*|protocol\.ext\.allow|uploadpack\.packobjectshook"
+    r"|.*\.(?:clean|cmd|command|driver|helper|process|program|receivepack|smudge|textconv|uploadpack|vcs)|alias\..*)",
     re.IGNORECASE,
 )
 _GIT_HELPERS = frozenset({"ssh", "gpg", "gpg2", "ssh-keygen"})  # Harmless when git starts them
@@ -132,7 +134,7 @@ WRAPPERS: dict[str, frozenset[str]] = {
     "arch": frozenset({"-arch", "-d", "-e"}),
     "caffeinate": frozenset({"-t", "-w"}),
     "exec": frozenset({"-a"}),
-    "flock": frozenset({"--conflict-exit-code", "--timeout", "--wait", "-E", "-w"}),
+    "flock": frozenset({"--command", "--conflict-exit-code", "--timeout", "--wait", "-E", "-c", "-w"}),
     "ionice": frozenset({"--class", "--classdata", "-c", "-n"}),
     "nice": frozenset({"--adjustment", "-n"}),
     "nohup": frozenset(),
@@ -141,7 +143,7 @@ WRAPPERS: dict[str, frozenset[str]] = {
     ),
     "setsid": frozenset(),
     "stdbuf": frozenset({"--error", "--input", "--output", "-e", "-i", "-o"}),
-    "taskset": frozenset(),
+    "taskset": frozenset({"-c", "--cpu-list"}),
     "time": frozenset({"--format", "--output", "-f", "-o"}),
     "timeout": frozenset({"--kill-after", "--signal", "-k", "-s"}),
     "watch": frozenset({"--equexit", "--interval", "-n", "-q"}),
@@ -204,15 +206,38 @@ def command_behind(name: str, args: Sequence[str]) -> list[str]:
     given = {option for option, _ in options}
     if name in {"taskset", "ionice"} and given & {"-p", "--pid"}:
         return []
-    rest = rest[_WORDS_BEFORE_COMMAND.get(name, 0) :]
+    if name == "flock" and given & {"-c", "--command"}:  # In front of the lock file
+        return ["sh", "-c", next(value for option, value in options if option in {"-c", "--command"})]
+    if not (name == "taskset" and given & {"-c", "--cpu-list"}):  # With them the set belongs to the option
+        rest = rest[_WORDS_BEFORE_COMMAND.get(name, 0) :]
     if name == "flock" and rest[:1] in (["-c"], ["--command"]):
         return ["sh", "-c", *rest[1:2]]
     if name == "watch" and rest and not given & {"-x", "--exec"}:
         return ["sh", "-c", " ".join(rest)]
     if name in CLEARING_WRAPPERS:
+        if opens_a_shell(name, args) and rest:
+            return ["sh", "-c", " ".join(rest)]
         while rest and re.match(r"[A-Za-z_]\w*=", rest[0]):
             del rest[0]
     return rest
+
+
+def taken_from_environment(name: str, args: Sequence[str]) -> list[str]:
+    """What a wrapper unsets or sets for the command behind it. ``exec -c`` and ``arch -c`` clear everything."""
+    options, _ = _split_options(name, args)
+    if name in {"exec", "arch"} and any(option == "-c" for option, _ in options):
+        return ["PYTHONPATH"]
+    return [value for option, value in options if name == "arch" and option in {"-d", "-e"}]
+
+
+def placeholder_of_xargs(args: Sequence[str]) -> str:
+    """The text that ``xargs -I{}`` replaces with a line of its input, or ``""``."""
+    for option, value in _split_options("xargs", args)[0]:
+        if option in {"-I", "-J"}:
+            return value
+        if option in {"-i", "--replace"}:
+            return value or next((a[2:] for a in args if re.match(r"-i.", a)), "{}")
+    return ""
 
 
 def opens_a_shell(name: str, args: Sequence[str]) -> bool:
@@ -245,7 +270,7 @@ def _awk_program(args: Sequence[str]) -> str | None:
 
 # Inside a pattern of awk or sed: `[...]`, in which the character that ends the pattern may stand.
 # The `+` behind a repetition keeps it from trying every other way to read a long text.
-_SET = r"\[\^?\]?(?:\[:\w+:\]|\\.|[^\]\\\n])*+\]"
+_SET = r"\[\^?\]?(?:\[:\w+:\]|\[=[^=\n]+=\]|\[\.[^.\n]+\.\]|\\.|[^\]\\\n])*+\]"
 _AWK_PATTERN = rf"/(?:\\.|{_SET}|[^/\\\n\[])++/"
 _AWK_WORD = (
     r"""(?P<skip>\s+|\#[^\n]*|\\\n)|(?P<text>"(?:\\.|[^"\\])*+")|(?P<name>[A-Za-z_]\w*)|(?P<number>[\d.]\w*)"""
@@ -271,7 +296,7 @@ def _awk_runs_commands(program: str) -> bool:
             return True
         after_value = kind in {"text", "number", "pattern"} or found[0] in {")", "]", "$"}
         if kind == "name":
-            after_value = found[0] not in {"print", "printf", "return", "in", "case", "else", "do", "getline"}
+            after_value = found[0] not in {"print", "printf", "return", "in", "case", "else", "do"}
     return False
 
 
@@ -310,10 +335,12 @@ def _sed_scripts(args: Sequence[str]) -> list[str] | None:
     return scripts or words[:1]
 
 
+# The same for sed, where a backslash inside the brackets is an ordinary character
+_SED_SET = r"\[\^?\]?(?:\[:\w+:\]|\[=[^=\n]+=\]|\[\.[^.\n]+\.\]|[^\]\n])*+\]"
 # Of the shell around it: "${from},${to}p", "$1p", "$((n + 1))d", which the reader above shows as `$((...))`
 _SED_VARIABLE = r"\$\{[^}]*\}|\$[A-Za-z_]\w+|\$[0-9@*#?]|\$\(\(\.\.\.\)\)|\$\(\.\.\.\)"
 _SED_PLACE_RE = re.compile(
-    rf"(?:{_SED_VARIABLE}|\d+|\$|/(?:\\.|{_SET}|[^/\\\n\[])*+/[IM]*|\\(.)(?:\\.|(?!\1).)*+\1[IM]*)(?:~\d+)?",
+    rf"(?:{_SED_VARIABLE}|\d+|\$|/(?:\\.|{_SED_SET}|[^/\\\n\[])*+/[IM]*|\\(.)(?:\\.|(?!\1).)*+\1[IM]*)(?:~\d+)?",
     re.DOTALL,
 )
 
@@ -362,8 +389,9 @@ def _sed_runs_commands(script: str) -> bool:
             skip(r"[ \t]*\d*")
         elif name in {"s", "y"} and pos < len(script):
             end = re.escape(script[pos])
-            part = rf"(?:\\.|{_SET}|(?!{end}).)*+"
             plain = rf"(?:\\.|(?!{end}).)*+"
+            # A bracket that nothing closes ends the part, or a text full of them would take very long
+            part = plain if end == r"\[" else rf"(?:\\.|{_SED_SET}|(?!{end})[^\[])*+"
             before = pos
             if not skip(rf"{end}{part if name == 's' else plain}{end}{plain}{end}"):
                 pos = before
@@ -449,13 +477,28 @@ def _tar_commands(args: Sequence[str]) -> list[str]:
     return [value.removeprefix("exec=") for value in found if not value.startswith(actions)]
 
 
+def _is_git_helper(command: str) -> bool:
+    """True for ``ssh -i key``, but not when it starts something else besides or on the other machine."""
+    text = command.replace("$(...)", "")
+    starts_more = re.search(r"[;&|`<>()\n]|proxycommand|localcommand", text, re.IGNORECASE)
+    return command.split()[:1] != [] and command.split()[0] in _GIT_HELPERS and starts_more is None
+
+
 def _git_setting(setting: str) -> list[str]:
     """The command in ``core.sshCommand=ssh -i key`` and other settings that take one."""
     name, _, value = setting.partition("=")
-    names_program = bool(re.search(r"[\s/!]", value)) or not name.lower().endswith(".helper")
-    if _GIT_COMMAND_SETTING_RE.fullmatch(name) and names_program and value not in {"true", "false"}:
-        return [value.removeprefix("!")]
-    return []
+    low = name.lower()
+    # They let git run programs that are not named here
+    if low == "core.hookspath":
+        return [] if value in {"", "/dev/null"} else ["git-hooks"]
+    if low == "protocol.ext.allow":
+        return ["git-remote-ext"] if value.lower() == "always" else []
+    # `credential.helper=store` names a part of git
+    names_program = bool(re.search(r"[/!]", value)) or not low.endswith(".helper")
+    if not _GIT_COMMAND_SETTING_RE.fullmatch(name) or not names_program or value in {"true", "false"}:
+        return []
+    command = value.removeprefix("!")
+    return [] if low.endswith((".sshcommand", ".program")) and _is_git_helper(command) else [command]
 
 
 def _git_commands(args: Sequence[str]) -> list[str] | None:
@@ -482,7 +525,7 @@ def _git_commands(args: Sequence[str]) -> list[str] | None:
         if rest[0] == "clone":
             settings = _values_of(_CommandOptions(("--config",), "c", "bjou"), rest[1:])
             found += [command for setting in settings for command in _git_setting(setting)]
-    return [c for c in found if c.split()[:1] and c.split()[0] not in _GIT_HELPERS]
+    return [c for c in found if c.split()[:1]]
 
 
 def scripts_inside(name: str, args: Sequence[str]) -> list[str] | None:
@@ -512,5 +555,5 @@ def _starts_programs(name: str, args: Collection[str]) -> bool:
     if name == "wmic":
         return "call" in {a.lower() for a in args}  # wmic process call create "..."
     if name == "rpm":
-        return any("%(" in a for a in args)
+        return any("%(" in a or "%{lua:" in a for a in args)
     return "-wrapper" in args  # Of gcc

@@ -17,7 +17,9 @@ from buckettrace import shell, tools
 _POSIX_SHELLS = frozenset({"ash", "bash", "dash", "ksh", "mksh", "sh", "zsh"})
 _WINDOWS_SHELLS = frozenset({"cmd", "powershell", "pwsh"})
 # Replacing one of these takes the hooks out of a Python that starts below
-_HOOK_VARS = frozenset({"PYTHONPATH", "BUCKETTRACE_CONFIG", "BUCKETTRACE_TRACE_DIR", "BUCKETTRACE_PKG_PARENT"})
+_HOOK_VARS = frozenset(
+    {"PYTHONPATH", "BUCKETTRACE_CONFIG", "BUCKETTRACE_TRACE_DIR", "BUCKETTRACE_PKG_PARENT", "BUCKETTRACE_SCOPE"}
+)
 # And one of these takes a client off the proxy, when there is one
 _PROXY_VARS = frozenset(
     {
@@ -28,6 +30,10 @@ _PROXY_VARS = frozenset(
         "STORAGE_EMULATOR_HOST",
     }
 )
+PROXY_ENV_VARS = tuple(sorted(_PROXY_VARS))
+# They name a file that a shell reads before its script. ``ENV`` is no such name here: only a shell that
+# somebody types into reads it, and many programs have a variable of that name.
+_SHELL_STARTUP_VARS = frozenset({"BASH_ENV", "ZDOTDIR"})
 _PYTHON_RE = re.compile(r"(?:python|pypy)w?(?:\d[\d.]*)?[td]*(?:-intel64|-dbg)?|pyw?")
 _PYTHON_LONG_VAL_FLAGS = frozenset({"--check-hash-based-pycs"})
 _PYTHON_INFO_FLAGS = frozenset({"-V", "-VV", "--version", "-h", "--help", "-?", "--help-all", "--help-env"})
@@ -38,14 +44,16 @@ _MANAGER_OPTIONS_WITH_VALUE = frozenset(
         # conda and poetry
         "-n", "--name", "--prefix", "--cwd",
         # uv
-        "-C", "-P", "-f", "-i", "-p", "-w", "--allow-insecure-host", "--cache-dir", "--color", "--config-file",
-        "--config-setting", "--config-settings-package", "--default-index", "--directory", "--env-file",
-        "--exclude-newer", "--exclude-newer-package", "--extra", "--extra-index-url", "--find-links",
-        "--fork-strategy", "--group", "--index", "--index-strategy", "--index-url", "--keyring-provider",
-        "--link-mode", "--no-binary-package", "--no-build-isolation-package", "--no-build-package",
-        "--no-extra", "--no-group", "--no-sources-package", "--only-group", "--package", "--prerelease",
-        "--project", "--python", "--python-platform", "--refresh-package", "--reinstall-package",
-        "--resolution", "--upgrade-package", "--with", "--with-editable", "--with-requirements",
+        "-C", "-P", "-b", "-c", "-f", "-i", "-p", "-w", "--allow-insecure-host", "--build-constraint",
+        "--cache-dir", "--color", "--config-file", "--config-setting", "--config-settings-package",
+        "--constraints", "--default-index", "--directory", "--env-file", "--exclude-newer",
+        "--exclude-newer-package", "--extra", "--extra-index-url", "--find-links", "--fork-strategy",
+        "--group", "--index", "--index-strategy", "--index-url", "--keyring-provider", "--link-mode",
+        "--no-binary-package", "--no-build-isolation-package", "--no-build-package", "--no-extra",
+        "--no-group", "--no-sources-package", "--only-group", "--overrides", "--package", "--prerelease",
+        "--project", "--python", "--python-downloads", "--python-platform", "--python-preference",
+        "--refresh-package", "--reinstall-package", "--resolution", "--upgrade-package", "--with",
+        "--with-editable", "--with-requirements",
     }
 )  # fmt: skip
 _SYSTEM_FOLDERS = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/", "/nix/store/")
@@ -75,6 +83,8 @@ NOT_SEEN_YET = "(left in the background, has not started yet)"
 _SWITCHED_OFF = "python (hooks switched off)"
 _CLEARS = "(clears hook variables)"
 _CHANGES = "shell script (changes hook variables)"
+# Stands for the text that ``xargs -I{}`` puts into a command
+_FROM_INPUT = "$LINE_FOR_XARGS"
 
 
 @dataclass(frozen=True)
@@ -87,6 +97,7 @@ class Launch:
     is_python: bool = False  # A Python command that can take the hooks through its environment
     direct: bool = False  # Started without a wrapper, so its parent is the process that asked for it
     program: str = ""  # What the expected Python runs, for a start that gives no process id
+    may_not_run: bool = False  # Behind ``xargs`` without input, or ``flock`` without the lock
     # Python that a shell leaves behind in the background, and whether the shell surely gets there
     behind: tuple[tuple[str, bool], ...] = ()
 
@@ -112,36 +123,95 @@ def _is_python_exe(token: str) -> bool:
     return _PYTHON_RE.fullmatch(_program_name(token)) is not None
 
 
-def _is_proxied(env: Mapping[str, str] | None) -> bool:
-    return bool((os.environ if env is None else env).get("BUCKETTRACE_PROXY_URL"))
+def _active_proxy_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The variables that lead clients to buckettrace's proxy; empty when there is none."""
+    from buckettrace.children import CHILD_GUARDS
+
+    pinned = CHILD_GUARDS.proxy_env()
+    if pinned.get("BUCKETTRACE_PROXY_URL"):
+        return pinned
+    for src in (env, os.environ):
+        if src and src.get("BUCKETTRACE_PROXY_URL"):
+            return {k: src[k] for k in _PROXY_VARS if k in src}
+    return {}
+
+
+def is_proxied(env: Mapping[str, str] | None = None) -> bool:
+    return bool(_active_proxy_env(env))
+
+
+def env_carries_proxy(env: Mapping[str, str] | None) -> bool:
+    """True when a client started with ``env`` still goes through the proxy, or when there is none."""
+    expected = _active_proxy_env(env)
+    src: Mapping[str, str] = os.environ if env is None else env
+    return all(src.get(name) == value for name, value in expected.items() if value)
+
+
+def _as_if_set(value: str, name: str) -> str:
+    """Fill in ``${NAME:-x}`` and ``${NAME:+x}`` for a variable that has a value, as those of the hooks do."""
+    value = re.sub(rf"%{name}%|\$env:{name}\b", lambda _: f"${name}", value, flags=re.IGNORECASE)
+    value = re.sub(r"\$\{(\w+)\}", r"$\1", value)
+    for _ in range(4):  # From the inside out, as deep as anybody writes them
+        value = re.sub(rf"\$\{{{name}:?[-=?][^{{}}]*\}}", lambda _: f"${name}", value)
+        value = re.sub(rf"\$\{{{name}:?\+([^{{}}]*)\}}", r"\1", value)
+    return value
 
 
 def _takes_hooks_away(assignment: str, *, proxied: bool) -> bool:
-    """True for ``PYTHONPATH=src``, but not for ``PYTHONPATH=src:$PYTHONPATH``."""
-    name, _, value = assignment.partition("=")
-    if name.endswith("+"):
-        return False  # `PYTHONPATH+=:src` keeps what is there
-    if name not in _HOOK_VARS and not (proxied and name in _PROXY_VARS):
+    """True when a variable of the hooks loses its value: ``PYTHONPATH=src``, but not ``src:$PYTHONPATH``.
+
+    A name without ``=`` stands for a variable that is unset or no longer exported.
+    """
+    target, has_value, value = assignment.partition("=")
+    found = re.fullmatch(r"(\w+)(\[.*\])?(\+?)", target, re.DOTALL)
+    if found is None or (found[1] not in _HOOK_VARS and not (proxied and found[1] in _PROXY_VARS)):
         return False
-    return re.search(rf"\$\{{?{name}\b", value) is None
+    name, index, appends = found.groups()
+    if not has_value or index:
+        return True  # `PYTHONPATH[0]=x` replaces the value of the variable
+    value = _as_if_set(value, name)
+    if name != "PYTHONPATH":
+        return value != "" if appends else value != f"${name}"
+    if appends:
+        return not value.startswith((":", ";")) and value != ""  # It would change the last folder
+    return "$PYTHONPATH" not in re.split(r"[:;]", value)
 
 
 @dataclass
 class _Unwrapped:
     command: list[str]
-    clears: bool = False  # A wrapper takes the hook variables away: ``env -i``, ``env -u PYTHONPATH``
+    clears: bool = False  # Replaced or cleared the variables that carry the hooks
     managed: bool = False  # Started by ``uv run`` and the like, which choose the Python
     unknown_variables: bool = False  # ``env $(cat .env) python job.py``
     from_input: bool = False  # ``xargs nice``: the program is in the input
+    may_not_run: bool = False
+    startup_script: bool = False  # ``env BASH_ENV=file`` makes a shell read that file first
+    path: str | None = None  # Where ``env PATH=...`` or ``env -P ...`` looks for the program
+
+
+def _split_string_of_env(words: Sequence[str], idx: int) -> list[str] | None:
+    """Put the words of ``env -S 'NAME=x python job.py'`` in place of the option at ``idx``."""
+    found = re.fullmatch(r"--split-string(?:=(.*))?|-[^-S]*S(.*)", words[idx], re.DOTALL)
+    if found is None:
+        return None
+    text = found[1] or found[2]
+    rest = words[idx + 1 :] if text else words[idx + 2 :]
+    # They may hold options of ``env`` as well, so they are read once more
+    return ["env", *shlex.split(text or "".join(words[idx + 1 : idx + 2])), *rest]
 
 
 def _unwrap(cmd: Sequence[str], env: Mapping[str, str] | None, cwd: str | None) -> _Unwrapped:
     """Strip command wrappers (env, uv run, poetry run, nice, timeout, xargs)."""
-    proxied = _is_proxied(env)
-    managed = unknown = from_input = False
+    proxied = is_proxied(env)
+    managed = unknown = from_input = may_not_run = startup_script = False
+    path: str | None = None
 
     def clears(assignment_or_name: str) -> bool:
         return _takes_hooks_away(assignment_or_name, proxied=proxied)
+
+    def look_in(folders: str) -> str:
+        known = os.environ if env is None else env
+        return os.pathsep.join(_expand(folder, known) for folder in folders.split(os.pathsep))
 
     cur = list(cmd)
     while cur:
@@ -172,48 +242,23 @@ def _unwrap(cmd: Sequence[str], env: Mapping[str, str] | None, cwd: str | None) 
                         return _Unwrapped([], clears=True)
                     idx += 1
                     continue
-                if tok in {"-S", "--split-string"} and idx + 1 < len(cur):
-                    try:
-                        split_toks = shlex.split(cur[idx + 1])
-                    except ValueError:
-                        return _Unwrapped([], clears=True)
-                    cur = split_toks + cur[idx + 2 :]
-                    idx = 0
-                    break
-                if tok.startswith("--split-string="):
-                    try:
-                        split_toks = shlex.split(tok.split("=", 1)[1])
-                    except ValueError:
-                        return _Unwrapped([], clears=True)
-                    cur = split_toks + cur[idx + 1 :]
-                    idx = 0
-                    break
-                if tok.startswith("-") and not tok.startswith("--") and "S" in tok[1:]:
-                    s_pos = tok.index("S", 1)
-                    rest_after_s = tok[s_pos + 1 :]
-                    if rest_after_s:
-                        try:
-                            split_toks = shlex.split(rest_after_s)
-                        except ValueError:
-                            return _Unwrapped([], clears=True)
-                        cur = split_toks + cur[idx + 1 :]
-                    elif idx + 1 < len(cur):
-                        try:
-                            split_toks = shlex.split(cur[idx + 1])
-                        except ValueError:
-                            return _Unwrapped([], clears=True)
-                        cur = split_toks + cur[idx + 2 :]
-                    else:
-                        return _Unwrapped([], clears=True)
-                    idx = 0
-                    break
-                if tok in {"-C", "--chdir", "-P", "-a", "--argv0"}:
+                if tok.startswith("-P"):  # Of BSD and macOS
+                    path = look_in(tok[2:] or "".join(cur[idx + 1 : idx + 2]))
+                    idx += 1 if tok[2:] else 2
+                    continue
+                if tok in {"-C", "--chdir", "-a", "--argv0"}:
                     idx += 2
                     continue
                 if tok.startswith(("-C", "--chdir=")):
                     idx += 1
                     continue
                 if tok.startswith("-"):
+                    try:
+                        split = _split_string_of_env(cur, idx)
+                    except ValueError:
+                        return _Unwrapped([], clears=True)
+                    if split is not None:
+                        cur, idx = split, 0
                     idx += 1
                     continue
                 if tok == "$(...)" and idx + 1 < len(cur):
@@ -223,6 +268,10 @@ def _unwrap(cmd: Sequence[str], env: Mapping[str, str] | None, cwd: str | None) 
                 if "=" in tok and not tok.startswith("="):
                     if clears(tok):
                         return _Unwrapped([], clears=True)
+                    name, _, value = tok.partition("=")
+                    if name == "PATH":
+                        path = look_in(value)
+                    startup_script = startup_script or (name in _SHELL_STARTUP_VARS and value != "")
                     idx += 1
                     continue
                 break
@@ -247,23 +296,49 @@ def _unwrap(cmd: Sequence[str], env: Mapping[str, str] | None, cwd: str | None) 
                 break
             cur = cur[idx:]
             continue
-        if exe in tools.WRAPPERS and _is_the_real_tool(cur[0], _find_program(cur[0], env, cwd), cwd):
-            if exe == "arch" and "-c" in cur[1:]:
+        found = _find_program(cur[0], _with_path(env, path), cwd)
+        if exe in tools.WRAPPERS and _is_the_real_tool(cur[0], found, cwd, own_path=path is not None):
+            args = cur[1:]
+            if any(clears(name) for name in tools.taken_from_environment(exe, args)):
                 return _Unwrapped([], clears=True)
-            cur = tools.command_behind(exe, cur[1:])
-            from_input = from_input or (exe == "xargs" and bool(cur))
+            cur = tools.command_behind(exe, args)
+            may_not_run = may_not_run or exe in {"flock", "xargs"}
+            if exe == "xargs" and cur:
+                from_input = True
+                line = tools.placeholder_of_xargs(args)
+                cur = [w.replace(line, _FROM_INPUT) for w in cur] if line else cur
             continue
         break
-    return _Unwrapped(cur, managed=managed, unknown_variables=unknown, from_input=from_input and not cur)
+    return _Unwrapped(
+        cur,
+        managed=managed,
+        unknown_variables=unknown,
+        from_input=from_input and (not cur or _FROM_INPUT in cur[0]),
+        may_not_run=may_not_run,
+        startup_script=startup_script,
+        path=path,
+    )
+
+
+def _with_path(env: Mapping[str, str] | None, path: str | None) -> Mapping[str, str] | None:
+    return env if path is None else {**(os.environ if env is None else env), "PATH": path}
 
 
 def _isolation_flag(cmd: Sequence[str]) -> str:
     """The first of Python's ``-I``, ``-E``, and ``-S`` in front of the script, or ``""``."""
+    is_py_launcher = _program_name(cmd[0]) in {"py", "pyw"}
     idx = 1
     while idx < len(cmd):
         tok = cmd[idx]
         if tok == "--" or not tok.startswith("-") or tok == "-":
             break
+        if is_py_launcher and (
+            tok.startswith("-V:")
+            or tok == "-V"
+            or re.fullmatch(r"-[23](?:\.\d+)?(?:-\d+)?(?:-arm64)?", tok, re.IGNORECASE) is not None
+        ):
+            idx += 2 if tok == "-V" else 1
+            continue
         if tok.startswith("--"):
             idx += 2 if tok in _PYTHON_LONG_VAL_FLAGS else 1
             continue
@@ -320,6 +395,10 @@ def env_carries_hooks(env: Mapping[str, str] | None) -> bool:
     src: Mapping[str, str] = os.environ if env is None else env
     if not src.get("BUCKETTRACE_CONFIG") or not src.get("BUCKETTRACE_TRACE_DIR"):
         return False
+    if os.environ.get("BUCKETTRACE_PKG_PARENT") and not src.get("BUCKETTRACE_PKG_PARENT"):
+        return False
+    if os.environ.get("BUCKETTRACE_SCOPE") == "run" and src.get("BUCKETTRACE_SCOPE") == "guard":
+        return False
     return BOOTSTRAP_DIR in (src.get("PYTHONPATH") or "").split(os.pathsep)
 
 
@@ -368,13 +447,16 @@ def _wraps_the_system_tool(path: str, name: str) -> bool:
     return any(call.search(line) for line in code)
 
 
-def _is_the_real_tool(token: str, found: str, cwd: str | None) -> bool:
-    """False when a project's own program carries the name of a harmless tool, such as ``./bin/sync``."""
+def _is_the_real_tool(token: str, found: str, cwd: str | None, *, own_path: bool = False) -> bool:
+    """False when a project's own program carries the name of a harmless tool, such as ``./bin/sync``.
+
+    ``own_path`` says that the command brings its own PATH, as ``env PATH=/tmp/x ls`` does.
+    """
     name = _program_name(token)
     explicit = bool(os.path.dirname(token))
-    if not found and explicit:
+    if not found and (explicit or own_path):
         return token.startswith(_SYSTEM_FOLDERS)  # `./install` in a folder that was not read right
-    if not found or not (explicit or tools.is_usual_script_name(name)):
+    if not found or not (explicit or own_path or tools.is_usual_script_name(name)):
         return True  # Not found: nothing runs, or the shell has its own version
     path = os.path.abspath(found)
     if path.startswith(_SYSTEM_FOLDERS) or "shims" in Path(path).parts:
@@ -392,7 +474,7 @@ def _is_the_real_tool(token: str, found: str, cwd: str | None) -> bool:
     if any(f != os.path.dirname(f) and path.startswith(f + os.sep) for f in folders):
         return False
     installed = (*_INSTALL_ROOTS, sys.prefix + os.sep, sys.base_prefix + os.sep)
-    return os.name == "nt" or not explicit or path.startswith(installed)
+    return os.name == "nt" or not (explicit or own_path) or path.startswith(installed)
 
 
 def _script_interpreter(found: str) -> str:
@@ -440,16 +522,23 @@ def script_folder(argv: Sequence[str]) -> str | None:
         tok = argv[idx]
         if not tok.startswith("-") or tok == "-":
             return os.path.realpath(tok if os.path.isdir(tok) else os.path.dirname(tok) or ".")
-        if not tok.startswith("--"):
-            flags = re.match(r"-[^cmWX]*", tok)
-            if flags is not None and "P" in flags[0]:
-                return None
-            if re.match(r"-[^WX]*[cm]", tok):
-                return ""
-            if tok[-1] in "WX":
-                idx += 1
-        elif tok in _PYTHON_LONG_VAL_FLAGS:
+        if tok == "--":
             idx += 1
+            continue
+        if tok.startswith("--"):
+            if tok in _PYTHON_LONG_VAL_FLAGS:
+                idx += 1
+            idx += 1
+            continue
+        for pos, flag in enumerate(tok[1:], start=2):
+            if flag == "P":
+                return None
+            if flag in "cm":
+                return ""
+            if flag in "WX":
+                if not tok[pos:]:
+                    idx += 1
+                break
         idx += 1
     return ""
 
@@ -504,7 +593,7 @@ class _ShellState:
 def _is_activation(cmd: Sequence[str]) -> bool:
     """``source venv/bin/activate`` and ``conda activate env`` only change the shell's variables."""
     if cmd[0] in {"source", ".", "call"}:
-        return len(cmd) >= 2 and re.split(r"[\\/]", cmd[1])[-1].startswith("activate")
+        return len(cmd) >= 2 and shell.is_activation_script(cmd[1])
     return cmd[0] in {"conda", "mamba", "micromamba"} and list(cmd[1:2]) in (["activate"], ["deactivate"])
 
 
@@ -531,6 +620,16 @@ def _combine(launches: Sequence[Launch]) -> Launch:
     )
 
 
+def _sums_run_commands(script: str, commands: Sequence[shell.Command]) -> bool:
+    """True for ``a='x[$(date)]'; echo $((a))``: a sum in bash runs what the text of a variable names."""
+    if not re.search(r"\(\(|\blet\s|\b(?:declare|typeset|local)\s+-[A-Za-z]*i", script):
+        return False
+    texts = [w.text.partition("=")[2] for c in commands for w in c.words if w.assigns]
+    # The reader shows a command that runs right there as `$(...)`. Any other one is text so far.
+    as_text = any(re.search(r"\$\((?!\.\.\.\)|\()|`", text) for text in texts)
+    return as_text and any("[" in text for text in texts)
+
+
 @_never_fails
 def inspect_shell_script(
     script: str,
@@ -549,15 +648,16 @@ def inspect_shell_script(
     A shell that reads a profile may end up with another PYTHONPATH, so each Python has to report in.
     ``functions`` are those the script finds, as the handler of a ``trap`` does.
     """
+    for_windows = os.name == "nt" if windows is None else windows
     try:
-        if os.name == "nt" if windows is None else windows:
+        if for_windows:
             parsed = shell.read_windows_script(script)
         else:
             parsed = shell.read_script(script, only_bash=only_bash, stops_at_errors=stops_at_errors)
     except shell.Unreadable:
         return Launch(gaps=("shell script",))
     state = _ShellState(env, cwd)
-    proxied = _is_proxied(env)
+    proxied = is_proxied(env)
     exported = {key[10:-2] for key in state.env if key.startswith("BASH_FUNC_")}  # Set by `export -f name`
     all_functions = {*functions, *parsed.functions, *exported}
     gaps: list[str] = []
@@ -566,9 +666,17 @@ def inspect_shell_script(
     is_python = False
     expect = program = ""
     path_before: str | None = None
+    if not for_windows and _sums_run_commands(script, parsed.commands):
+        gaps.append("shell script")
 
     def changes_hooks(words: Sequence[str], *, removes: bool = False) -> bool:
         return any(_takes_hooks_away(w, proxied=proxied) for w in words if removes or "=" in w)
+
+    def has_flag(cmd: Sequence[str], sign: str, letter: str) -> bool:
+        return any(re.fullmatch(rf"\{sign}[A-Za-z]*{letter}[A-Za-z]*", t) for t in cmd[1:])
+
+    def sets_startup_file(words: Sequence[str]) -> bool:
+        return any(w.partition("=")[0] in _SHELL_STARTUP_VARS and w.partition("=")[2] for w in words)
 
     def exists(name: str) -> bool:
         return bool(_find_program(name, state.env, state.cwd))
@@ -587,6 +695,8 @@ def inspect_shell_script(
         replaced = changes_hooks(assignments)
         if any(a.startswith("PS4=") and re.search(r"\$\(|`", a.replace("$(...)", "")) for a in assignments):
             gaps.append("shell script")  # `set -x` runs it for every line
+        if sets_startup_file(assignments):
+            gaps.append("shell script")
         words = words[count:]
         skips_functions = False
         while len(words) > 1 and words[0].text in {"command", "builtin"}:
@@ -606,8 +716,11 @@ def inspect_shell_script(
             sure = name in command.functions or name in sure_functions
             if sure or not exists(name):
                 continue  # What the function does is part of the script
-        if command.doubtful and (words[0].dynamic or not (name in _SHELL_STARTERS or exists(name))):
-            continue  # `((i++))` as a shell without sums reads it: it finds no program called "i++"
+        if words[0].dynamic:
+            if command.in_a_sum:
+                continue  # `(($i + 1))` as a shell without sums reads it
+        elif command.doubtful and not (name in _SHELL_STARTERS or exists(name)):
+            continue  # `((i++))` in the same way: there is no program called "i++"
         if words[0].dynamic or name in {"eval", "mapfile", "readarray"}:
             gaps.append("shell script")
         elif name == "trap":
@@ -628,18 +741,35 @@ def inspect_shell_script(
                 is_python = is_python or found.is_python
         elif name == "alias":
             gaps.extend(["shell script"] if any("=" in t for t in cmd[1:]) else [])
-        elif name in {"export", "unset", "declare", "typeset", "readonly"}:
+        elif name in {"export", "unset", "declare", "typeset", "readonly", "local"}:
             state.assign(cmd[1:])
-            if changes_hooks(cmd[1:], removes=name == "unset"):
+            declares = name in {"declare", "typeset", "local"}
+            unexports = name == "unset" or (
+                has_flag(cmd, "-", "n") if name == "export" else declares and has_flag(cmd, "+", "x")
+            )
+            if changes_hooks(cmd[1:], removes=unexports):
                 gaps.append(_CHANGES)
+            second_names = [t.partition("=")[2] for t in cmd[1:]] if declares and has_flag(cmd, "-", "n") else []
+            if changes_hooks(second_names, removes=True):
+                gaps.append(_CHANGES)  # `declare -n other=PYTHONPATH`
+            if sets_startup_file(cmd[1:]):
+                gaps.append("shell script")
             if any(w.dynamic and not w.assigns for w in words[1:]):
                 state.env[_UNKNOWN_VARIABLES] = "1"
-            if any(re.fullmatch(r"-[a-z]*f[a-z]*", t) for t in cmd[1:]):
+            if has_flag(cmd, "-", "f"):
                 state.env.update((f"BASH_FUNC_{t}%%", "") for t in cmd[1:] if name != "unset" and t in all_functions)
         elif _is_activation(cmd):
             continue
         elif name in {"source", "."}:
             gaps.append("shell script")
+        elif name == "read" or (name == "printf" and cmd[1:2] and cmd[1].startswith("-v")):
+            # `printf -v NAME text` writes to a variable, too
+            targets = cmd[1:] if name == "read" else [cmd[1][2:] or "".join(cmd[2:3])]
+            if changes_hooks([t.partition("=")[0] for t in targets], removes=True):
+                gaps.append(_CHANGES)
+        elif for_windows and name.lower() == "set":
+            if changes_hooks([t.partition("=")[0].upper() + t[t.find("=") :] for t in cmd[1:] if "=" in t]):
+                gaps.append(_CHANGES)
         elif name in _SHELL_BUILTINS:
             if name in {"cd", "pushd", "popd"}:
                 state.change_folder(name, cmd[1:])
@@ -652,6 +782,8 @@ def inspect_shell_script(
             if replaced and (found.is_python or found.maybe):
                 gaps.append(_SWITCHED_OFF)
                 continue
+            if replaced and proxied and found.gaps:
+                gaps.append(_CHANGES)  # The proxy covers a program only as long as its address is known
             gaps.extend(found.gaps)
             maybe.extend(found.maybe)
             behind.extend(found.behind)
@@ -661,9 +793,13 @@ def inspect_shell_script(
                 maybe.extend([] if found.maybe else [found.program])
             elif command.in_background and found.program:
                 behind.append((found.program, command.reached and state.goes_on))
-            elif found.direct and not found.maybe and surely_runs:
-                expect = expect or f"{found.expect_label} in a shell"
-                program = program or found.program
+            elif found.is_python and not found.maybe and surely_runs and not found.may_not_run:
+                if found.direct and not expect:
+                    expect = f"{found.expect_label} in a shell"
+                    program = found.program
+                elif found.program:
+                    # One process id stands for the whole shell, so the others have to report by name
+                    maybe.append(found.program)
     return Launch(
         gaps=tuple(dict.fromkeys(gaps)),
         is_python=is_python,
@@ -694,6 +830,7 @@ def inspect_command(
         return Launch(gaps=("xargs",))
     if not inner:
         return _INERT
+    env = _with_path(env, unwrapped.path)
     if unwrapped.unknown_variables:
         env = {**(os.environ if env is None else env), _UNKNOWN_VARIABLES: "1"}
     direct = inner == cmd
@@ -707,6 +844,8 @@ def inspect_command(
         script, reads_profile, stops_at_errors = _shell_call(args, windows=windows)
         if script is None:
             return Launch(gaps=(name,))
+        if unwrapped.startup_script:
+            return Launch(gaps=("shell script",))
         return inspect_shell_script(
             script,
             env=env,
@@ -716,14 +855,18 @@ def inspect_command(
             stops_at_errors=stops_at_errors,
             only_bash=name == "bash" and not {"--posix", "posix"} & set(args),
         )
-    is_real = _is_the_real_tool(inner[0], file, cwd)
+    is_real = _is_the_real_tool(inner[0], file, cwd, own_path=unwrapped.path is not None)
     if name in tools.CLEARING_WRAPPERS and is_real:
         behind = tools.command_behind(name, args)
         if not behind and tools.opens_a_shell(name, args):
             return Launch(gaps=(name,))
         # It clears the environment, and with it the hooks
         below = inspect_command(behind, env=env, cwd=cwd)
-        return _INERT if below.inert else Launch(gaps=(*below.gaps, *([_SWITCHED_OFF] if below.is_python else [])))
+        if below.inert:
+            return _INERT
+        lost = [_SWITCHED_OFF] if below.is_python else []
+        lost += [f"{name} {_CLEARS}"] if is_proxied(env) else []  # And the address of the proxy
+        return Launch(gaps=(*below.gaps, *lost))
     if name == "find" and is_real:
         return _combine([inspect_command(c, env=env, cwd=cwd) for c in tools.commands_of_find(args)])
 
@@ -736,7 +879,13 @@ def inspect_command(
         program = python_program(inner)
         if env is not None and _UNKNOWN_VARIABLES in env:
             return Launch(is_python=True, maybe=(program,), program=program)
-        return Launch(expect_label="python", is_python=True, direct=direct, program=program)
+        return Launch(
+            expect_label="python",
+            is_python=True,
+            direct=direct,
+            program=program,
+            may_not_run=unwrapped.may_not_run,
+        )
 
     scripts = tools.scripts_inside(name, args) if name != "find" else None
     if scripts is not None and is_real:
@@ -752,7 +901,14 @@ def inspect_command(
             runs = Launch(gaps=(name,))
         if runs.is_python and not runs.gaps:
             maybe = (name,) if runs.maybe else ()  # `#!/usr/bin/env -S uv run --script`
-            return Launch(expect_label=name, is_python=True, maybe=maybe, direct=direct, program=name)
+            return Launch(
+                expect_label=name,
+                is_python=True,
+                maybe=maybe,
+                direct=direct,
+                program=name,
+                may_not_run=unwrapped.may_not_run,
+            )
         if any(is_python_gap(g) for g in runs.gaps):
             return Launch(gaps=(f"{name} ({runs.gaps[0]})",))
     return Launch(gaps=(name,))
@@ -807,7 +963,11 @@ def inspect_popen(
 
 
 def is_python_gap(name: str) -> bool:
-    """True for gaps left by Python itself, which a storage proxy does not close."""
-    return name.startswith(("python", "a worker", "a child", "subinterpreter")) or name.endswith(
-        ("(did not load the hooks)", NOT_SEEN_YET)
+    """True for gaps that a storage proxy does NOT close (unhooked Python, opaque shells, or env-clearing)."""
+    return (
+        name.startswith(("python", "a worker", "a child", "subinterpreter"))
+        or name in {"shell script", "unknown program", "sudo", "doas", "xargs"}
+        or name.endswith(("(did not load the hooks)", NOT_SEEN_YET, _CLEARS))
+        or name == _CHANGES
+        or re.search(r"\(python -[IES]\)$", name) is not None
     )

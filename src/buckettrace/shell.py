@@ -62,6 +62,7 @@ class Command:
     in_background: bool = False
     functions: frozenset[str] = frozenset()  # Names that surely stand for a function here
     doubtful: bool = False  # Some shells see a command here and others do not
+    in_a_sum: bool = False  # The latter, because they know sums such as ``(($x + 1))``
 
     @property
     def at(self) -> int:
@@ -539,7 +540,7 @@ def _read_commands(tokens: list[_Token], *, stops_at_errors: bool = False) -> Sc
             leave_behind(chain_from)
         names = [w for w in words if not w.assigns] or [Word("")]
         name, args = names[0].text, [w.text for w in names[1:]]
-        activates = name in {"source", "."} and bool(args) and _is_activation_script(args[0])
+        activates = name in {"source", "."} and bool(args) and is_activation_script(args[0])
         may_fail = name not in _SURE_TO_SUCCEED and not activates
         if after == "||" or (after == "&&" and may_fail):
             certain = False
@@ -697,8 +698,10 @@ def _text(token: _Token) -> str:
     return token.text if isinstance(token, Word) else str(token)
 
 
-def _is_activation_script(path: str) -> bool:
-    return re.split(r"[\\/]", path)[-1].startswith("activate")
+def is_activation_script(path: str) -> bool:
+    """True for the file that ``venv`` and conda put into an environment."""
+    name = re.split(r"[\\/]", path)[-1].lower()
+    return name in {f"activate{ending}" for ending in ("", ".bat", ".csh", ".fish", ".nu", ".ps1", ".xsh")}
 
 
 def _stops_at_errors(args: Collection[str], *, letter: str = "e", word: str = "errexit") -> bool:
@@ -731,8 +734,9 @@ def _find_functions(scripts: list[Script]) -> None:
     first_call = min(
         (c.at for c in commands if id(c) not in inside and _may_call(c, names)), default=float("inf")
     )
-    removed = {w.text for c in commands if c.name and c.name.text == "unset" for w in c.words}
-    varies = any(c.name and c.name.text == "unset" and any(w.dynamic for w in c.words) for c in commands)
+    unsets = [c.words for c in commands if _is_unset(c)]
+    removed = {w.text for words in unsets for w in words}
+    varies = any(w.dynamic for words in unsets for w in words)
     sure = [] if varies else [f for f in main.definitions if f.certain and f.name not in removed]
     first_of: dict[str, int] = {}
     for one in sure:
@@ -744,6 +748,12 @@ def _find_functions(scripts: list[Script]) -> None:
             command.functions = frozenset(n for n, defined in first_of.items() if defined < at)
         elif name is not None and first_of.get(name.text, at) < at:
             command.functions = frozenset({name.text})
+
+
+def _is_unset(command: Command) -> bool:
+    """True for ``unset``, also behind ``builtin`` and ``command``."""
+    names = [w.text for w in command.words if not w.assigns and w.text not in {"builtin", "command", "-p", "--"}]
+    return names[:1] == ["unset"]
 
 
 def _may_call(command: Command, functions: Collection[str]) -> bool:
@@ -798,6 +808,11 @@ def read_script(text: str, *, only_bash: bool = False, stops_at_errors: bool = F
         raise Broken("a quote or bracket is not closed")
     whole = [script for script, is_broken in readings if not is_broken]
     everywhere = set.intersection(*({c.texts for c in script.commands} for script in whole))
+    with_sums = [
+        {c.texts for c in script.commands}
+        for (script, is_broken), posix in zip(readings, _READINGS)
+        if BRACKETS not in posix and not is_broken
+    ]
     functions: dict[tuple[str, ...], frozenset[str]] = {}
     for script, _ in readings:
         for command in script.commands:
@@ -812,6 +827,7 @@ def read_script(text: str, *, only_bash: bool = False, stops_at_errors: bool = F
     for command in merged.commands:
         command.functions = functions[command.texts]
         command.doubtful = command.texts not in everywhere
+        command.in_a_sum = bool(with_sums) and not any(command.texts in texts for texts in with_sums)
         command.certain = command.certain and not command.doubtful and len(whole) == len(readings)
     return merged
 
@@ -839,4 +855,7 @@ def read_windows_script(text: str) -> Script:
             at = 0 if '"' in word or "^" in word else None
             plain = re.sub(r"\^(.)", r"\1", word.replace('"', ""))
             tokens.append(Word(plain, at, dynamic="$" in word or bool(re.search(r"%\w+%", word))))
+    at_start = [pos == 0 or isinstance(tokens[pos - 1], _Operator) for pos in range(len(tokens))]
+    if any(start and _text(tok).lower() in {"if", "for"} for start, tok in zip(at_start, tokens)):
+        raise Unreadable("cmd writes them in another way than the shells below")
     return _read_commands(tokens)

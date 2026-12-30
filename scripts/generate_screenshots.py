@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from buckettrace import __version__
 from buckettrace.analyzer import analyze_events
 from buckettrace.demo import build_demo_report
 from buckettrace.models import StorageEvent, TraceReport
@@ -114,7 +115,7 @@ def _build_notebook_demo_report() -> TraceReport:
         command=["%%buckettrace", "--deny-write", "gs://prod-*", "--max-list", "50", "--max-head", "500", "--runs-per-month", "720", "--workers", "12"],
         duration_seconds=1.84,
         child_exit_code=1,
-        tool_version="0.1.0",
+        tool_version=__version__,
         generated_at=ts,
         instrumented=True,
     )

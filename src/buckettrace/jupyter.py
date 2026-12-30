@@ -241,7 +241,7 @@ class BucketTraceNotebookController:
             if isinstance(error_in, BucketWriteBlockedError):
                 return None if quiet else rep
             # Surface non-block errors cleanly without hiding them behind a green CLEAN card.
-            if rep.total_calls > 0 and not quiet:
+            if (rep.total_calls > 0 or rep.blocked_calls > 0 or rep.incomplete) and not quiet:
                 _display_report(rep, self.ipython)
             return None
         if rep.budget_violations:

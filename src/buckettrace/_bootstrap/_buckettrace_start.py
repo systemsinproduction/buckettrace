@@ -35,11 +35,13 @@ class _ImportLog:
                 self.imports.setdefault((globals or {}).get("__name__", ""), set()).add(name.partition(".")[0])
             return original(name, globals, locals, fromlist, level)
 
+        self._logged = logged
         builtins.__import__ = logged
         return self
 
     def __exit__(self, *exc: object) -> None:
-        builtins.__import__ = self._original
+        if builtins.__import__ is self._logged:
+            builtins.__import__ = self._original
 
     def needed_by(self, module: str) -> set[str]:
         """Everything that ``module`` has loaded, directly or through another module."""
@@ -60,9 +62,10 @@ def _give_way_to_local_modules(keep: set[str]) -> None:
     The hooks have already imported the standard ``token``, so forget that one again. The hooks keep
     their own reference to it.
     """
+    from buckettrace.hooks import forget_module
     from buckettrace.processes import script_folder
 
-    folders = [script_folder(sys.orig_argv)]
+    folders = [] if sys.flags.safe_path else [script_folder(sys.orig_argv)]
     for entry in sys.path:
         if entry and os.path.isfile(os.path.join(entry, "os.py")):
             break  # The standard library. What comes before it wins over it.
@@ -83,6 +86,7 @@ def _give_way_to_local_modules(keep: set[str]) -> None:
     for name in early:
         if name.partition(".")[0] in local:
             del sys.modules[name]
+            forget_module(name)
 
 
 def _users_own_sitecustomize() -> str:
@@ -99,7 +103,13 @@ def _run(path: str) -> None:
 
     spec = importlib.util.spec_from_file_location(_USERS_OWN, path)
     if spec and spec.loader:
-        spec.loader.exec_module(importlib.util.module_from_spec(spec))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[_USERS_OWN] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(_USERS_OWN, None)
+            raise
 
 
 def _start_guards(cfg_path: str, trace_dir: str) -> None:
@@ -124,14 +134,21 @@ def _start_guards(cfg_path: str, trace_dir: str) -> None:
             sys.path.remove(pkg_parent)
 
 
+def _is_resource_tracker() -> bool:
+    """True for multiprocessing's helper that cleans up semaphores and shared memory after the program."""
+    head, _, end = sys.orig_argv[-1].partition(".resource_tracker import main;main(")
+    known = head in {"from multiprocessing", "from multiprocess"} and end[-1:] == ")" and end[:-1].isdigit()
+    return known and sys.argv == ["-c"]
+
+
 def _start(fail: Callable[[str], None]) -> bool:
     """Start the guards; False when there are none."""
     cfg_path = os.environ.get("BUCKETTRACE_CONFIG", "").strip()
     trace_dir = os.environ.get("BUCKETTRACE_TRACE_DIR", "").strip()
     if not cfg_path and not trace_dir:
         return False
-    if any("multiprocessing.resource_tracker" in arg for arg in sys.orig_argv[1:4]):
-        return False  # Only cleans up semaphores and shared memory, and outlives the run it belongs to
+    if _is_resource_tracker():
+        return False  # It outlives the run it belongs to
 
     # Fail closed if buckettrace bootstrap variables are set but malformed/unreadable
     if not cfg_path or not trace_dir:

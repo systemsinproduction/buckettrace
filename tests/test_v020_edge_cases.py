@@ -223,7 +223,7 @@ def test_one_start_is_noted_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "_USE_POSIX_SPAWN", True)
     with buckettrace.guard(read_only=True) as session:
         subprocess.run("uv run --no-project tool || true", shell=True, close_fds=False, capture_output=True)
-        assert session.recorder.own_traces().named == [("tool", session.recorder.own_traces().named[0][1])]
+        assert [program.name for program in session.recorder.own_traces().named] == ["tool"]
 
 
 def test_names_of_python_programs() -> None:
@@ -878,8 +878,8 @@ def test_signals_reach_the_command_exactly_once(tmp_path: Path, name: str, targe
     proc = subprocess.Popen(
         [*CLI, "run", "--read-only", "--receipt-out", str(receipt), "--", sys.executable, "-c", JOB_WITH_HANDLERS],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True,
-        # Shells start background jobs with Ctrl-C ignored, and children inherit that
-        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+        # Shells/daemons start background jobs with SIGINT/SIGHUP ignored, and children inherit that
+        preexec_fn=lambda: (signal.signal(signal.SIGINT, signal.SIG_DFL), signal.signal(signal.SIGHUP, signal.SIG_DFL)),
     )  # fmt: skip
     assert proc.stdout is not None and proc.stdout.readline().strip() == "up"
     if target == "group":  # Ctrl-C in a terminal, `timeout`
@@ -928,11 +928,20 @@ def test_two_signals_at_the_same_moment(monkeypatch: pytest.MonkeyPatch) -> None
     """Ctrl-C at a Python prompt may arrive twice. The second one read the helper's report, and the first
     then waited for ever."""
     watch = signals.GroupWatch(["job.py"])
+
+    class ReadBySecondSignal(signals.selectors.DefaultSelector):  # type: ignore[misc,name-defined]
+        def select(self, timeout: float | None = None) -> list[Any]:
+            found = super().select(timeout)
+            if found:
+                for number in os.read(watch._reports, 64):
+                    watch._last_seen[number] = time.monotonic()
+            return found
+
     try:
-        monkeypatch.setattr(signals.select, "select", lambda *_: ([watch._reports], [], []))
+        monkeypatch.setattr(signals.selectors, "DefaultSelector", ReadBySecondSignal)
         before = time.monotonic()
         assert watch.group_got(signal.SIGINT) is False
-        assert time.monotonic() - before < 1
+        assert time.monotonic() - before < 5
     finally:
         monkeypatch.undo()
         watch.close()

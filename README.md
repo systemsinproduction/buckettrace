@@ -34,7 +34,7 @@ Stop scripts, notebooks, and tests from writing to production buckets, and see w
 | `pandas` Parquet by default, `pyarrow.parquet`, `pyarrow.dataset`, `pyarrow.fs` | Yes | **No** | These use pyarrow's C++ client. buckettrace checks every write before that client sends it, and says that requests were not counted. |
 | Python child processes: `subprocess`, `os.exec*`, `multiprocessing`, `pytest-xdist` | Yes | Yes | The guard is passed on to them, whatever environment your code gives them |
 | DuckDB, Polars, PyArrow C++, Spark, Go, Node, `aws` CLI against a **local or custom endpoint** | Yes | Yes | `--proxy-upstream` and a client that uses the proxy address |
-| Native engines against **cloud HTTPS**: `duckdb`, `polars`, `deltalake`, `obstore`, `lance`, `tensorflow`, GDAL (`rasterio`, `fiona`, `pyogrio`), `awscrt`, Google Storage over gRPC, and [others](src/buckettrace/models.py) | **No** | **No** | Reported as `PARTIAL COVERAGE` |
+| Native engines against **cloud HTTPS**: `duckdb`, `polars`, `deltalake`, `obstore`, `lance`, `tensorflow`, GDAL (`rasterio`, `fiona`, `pyogrio`), `awscrt`, Google Storage over gRPC, and [others](https://github.com/systemsinproduction/buckettrace/blob/main/src/buckettrace/models.py) | **No** | **No** | Reported as `PARTIAL COVERAGE` |
 | Other programs a script starts: `curl`, `aws`, `gsutil`, `bash deploy.sh`, `python -I` | **No** | **No** | Reported by name as `RAN OUTSIDE THE GUARD` |
 
 When buckettrace notices something that it could not check, the status is `INCOMPLETE` and the receipt is not verified. It notices the engines and programs in the last two rows. It does not notice clients that open network sockets themselves, such as Twisted or `asyncio.open_connection`. With write rules or limits switched on, the command also exits `2`. If you know that the program or engine is harmless, name it: `--allow-untraced duckdb`. The receipt lists every name you accepted.
@@ -165,7 +165,7 @@ pytest --buckettrace \
   --buckettrace-html storage-report.html
 ```
 
-The guard starts before the first `conftest.py` is loaded and lasts until pytest's process ends.
+The guard starts before the first `conftest.py` is loaded and lasts until pytest's process ends. If a rule is broken after the last test, for example in an exit handler, the report is corrected and pytest ends with exit code 120.
 
 ---
 
@@ -289,7 +289,7 @@ You can also pass bucket regions on the CLI without a config file: `--bucket-reg
 - **Child processes need Python 3.11 or newer.** An older Python stops with an error instead of running unguarded.
 - **Costs are estimates.** They use list prices for the first volume tier. AWS charges more than `$0.02/GB` for some region pairs, mostly outside North America and Europe; set `[pricing.s3] egress_per_gb` for those.
 - **Receipts are checksums, not signatures.** Pair them with `actions/attest-build-provenance`, as shown above, to bind them to a commit and a workflow.
-- **pyarrow datasets:** while the hooks are installed, `dataset.filesystem` has no S3-specific attributes such as `region`. Filesystems you create yourself keep them. Private modules such as `pyarrow._s3fs` are not covered.
+- **pyarrow datasets:** while the hooks are installed, `dataset.filesystem` has no S3-specific attributes such as `region`. Filesystems you create yourself keep them. Private Cython modules such as `pyarrow._s3fs` are not hooked directly, and are reported as unchecked when imported without `pyarrow.fs`.
 - **Overhead:** 0.2 to 0.3 ms per call and about 50 ms per Python child process, measured with boto3 `head_object` against a local server on an Apple silicon laptop.
 
 ---
@@ -303,4 +303,4 @@ You can also pass bucket regions on the CLI without a config file: `--bucket-reg
 - **Environment:** while a guard is on, buckettrace sets `BUCKETTRACE_*` variables and adds one entry to `PYTHONPATH` so that child processes are guarded. It restores them when the guard ends.
 - **Temporary files:** a private folder holds the rules and the recorded calls, and is deleted when the guard ends. Folders of guards that were killed are removed by a later guard after one day.
 
-See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+See [SECURITY.md](https://github.com/systemsinproduction/buckettrace/blob/main/SECURITY.md) for reporting vulnerabilities.
