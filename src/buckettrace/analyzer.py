@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter, defaultdict
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from buckettrace.models import (
     AntiPattern,
+    BudgetViolation,
     CallerStats,
     PrefixStats,
     StorageEvent,
@@ -19,10 +20,12 @@ from buckettrace.models import (
     utc_now_iso,
 )
 from buckettrace.policy import PolicyConfig, evaluate_budgets
+from buckettrace.processes import is_python_gap
 from buckettrace.pricing import calculate_cost_breakdown, event_total_cost, is_cross_region
 from buckettrace.uri import CANONICAL_SCHEME
 
 SMALL_FILE_BYTES = 1 * 1024 * 1024  # 1 MiB
+RECEIPT_SCHEMA_VERSION = 2
 DATA_TRANSFER_OPS = frozenset({"GET", "GET_RANGE", "PUT", "COPY", "MPU_UPLOAD"})
 WRITE_COUNT_OPS = frozenset({"PUT", "COPY", "MPU_UPLOAD", "MPU_COMPLETE", "MUTATE_META"})
 
@@ -35,6 +38,56 @@ def _write_succeeded(ev: StorageEvent) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class Coverage:
+    """What a trace could not see, after taking the user's ``--allow-untraced`` names into account."""
+
+    native: tuple[str, ...] = ()
+    programs: tuple[str, ...] = ()
+    acknowledged: tuple[str, ...] = ()
+    uncounted: tuple[str, ...] = ()
+    proxy_upstream: str = ""
+
+
+def _clean_names(names: Iterable[str] | None) -> list[str]:
+    return sorted({str(n).strip() for n in (names or ()) if str(n).strip()})
+
+
+def assess_coverage(
+    policy: PolicyConfig,
+    *,
+    native: Iterable[str] | None = None,
+    programs: Iterable[str] | None = None,
+    uncounted: Iterable[str] | None = None,
+    proxy_upstream: str = "",
+) -> Coverage:
+    """Split what stayed unseen into open questions and names the user vouched for."""
+    if proxy_upstream:
+        # Native clients and programs were pointed at the proxy, which checks and counts them.
+        # A client known to have gone elsewhere is still reported as uncounted.
+        # So is Python without hooks: nothing says that it uses the proxy.
+        programs = [n for n in (programs or ()) if is_python_gap(n)]
+        native = ()
+    vouched = set(policy.allow_untraced)
+    acknowledged: list[str] = []
+    open_native: list[str] = []
+    open_programs: list[str] = []
+    for name in _clean_names(native):
+        # A library whose hooks failed is no native engine: what it does was meant to be checked
+        native_engine = "(version not supported:" not in name
+        accepted = (policy.allow_native_untraced and native_engine) or name.lower() in vouched
+        (acknowledged if accepted else open_native).append(name)
+    for name in _clean_names(programs):
+        (acknowledged if name.lower() in vouched else open_programs).append(name)
+    return Coverage(
+        native=tuple(open_native),
+        programs=tuple(open_programs),
+        acknowledged=tuple(sorted(acknowledged)),
+        uncounted=tuple(_clean_names(uncounted)),
+        proxy_upstream=proxy_upstream,
+    )
+
+
 def build_zero_write_receipt(
     *,
     command: list[str],
@@ -42,9 +95,10 @@ def build_zero_write_receipt(
     events: list[StorageEvent],
     generated_at: str,
     instrumented: bool = True,
-    unmonitored_native_modules: Sequence[str] | None = None,
+    coverage: Coverage | None = None,
 ) -> ZeroWriteReceipt:
     """Create a deterministic SHA-256 integrity receipt (checksum) of zero protected writes."""
+    cov = coverage or Coverage()
     mutating_allowed = 0
     mutating_blocked = 0
     mutating_would_block = 0
@@ -68,23 +122,19 @@ def build_zero_write_receipt(
             if _write_succeeded(ev):
                 bytes_written_allowed += ev.bytes_written
 
-    native_mods = (
-        []
-        if policy.allow_native_untraced
-        else sorted({str(m).strip() for m in (unmonitored_native_modules or ()) if str(m).strip()})
-    )
     has_guard = policy.read_only or bool(policy.deny_write) or bool(policy.allow_write)
     verified = (
         policy.mode == "enforce"
         and has_guard
         and bool(instrumented)
-        and len(native_mods) == 0
+        and not cov.native
+        and not cov.programs
         and protected_succeeded == 0
         and mutating_would_block == 0
     )
 
     payload = {
-        "schema_version": 1,
+        "schema_version": RECEIPT_SCHEMA_VERSION,
         "generated_at": generated_at,
         "command": list(command),
         "mode": policy.mode,
@@ -92,7 +142,11 @@ def build_zero_write_receipt(
         "deny_write": list(policy.deny_write),
         "allow_write": list(policy.allow_write),
         "instrumented": bool(instrumented),
-        "unmonitored_native_modules": native_mods,
+        "unmonitored_native_modules": list(cov.native),
+        "unmonitored_programs": list(cov.programs),
+        "acknowledged_untraced": list(cov.acknowledged),
+        "uncounted_clients": list(cov.uncounted),
+        "proxy_upstream": cov.proxy_upstream,
         "total_calls": len(events),
         "mutating_calls_allowed": mutating_allowed,
         "mutating_calls_blocked": mutating_blocked,
@@ -357,9 +411,16 @@ def analyze_events(
     tool_version: str,
     generated_at: str | None = None,
     instrumented: bool = True,
+    damaged: bool = False,
     unmonitored_native_modules: Sequence[str] | None = None,
+    unmonitored_programs: Mapping[str, str] | None = None,
+    uncounted_clients: Iterable[str] | None = None,
+    proxy_upstream: str = "",
 ) -> TraceReport:
-    """Aggregate raw events into a full TraceReport with costs, anti-patterns, receipt, and budgets."""
+    """Aggregate raw events into a full TraceReport with costs, anti-patterns, receipt, and budgets.
+
+    ``unmonitored_programs`` maps each program that ran outside the hooks to the line that started it.
+    """
     ts = generated_at or utc_now_iso()
 
     # Backfill missing/local bucket regions from observed x-amz-bucket-region headers or [bucket_regions] config
@@ -391,10 +452,13 @@ def analyze_events(
             resolved_events.append(replace(ev, region=found_region) if found_region else ev)
         events = resolved_events
 
-    native_mods = (
-        []
-        if policy.allow_native_untraced
-        else sorted({str(m).strip() for m in (unmonitored_native_modules or ()) if str(m).strip()})
+    program_callers = {k: v for k, v in (unmonitored_programs or {}).items() if k.strip()}
+    coverage = assess_coverage(
+        policy,
+        native=unmonitored_native_modules,
+        programs=program_callers,
+        uncounted=uncounted_clients,
+        proxy_upstream=proxy_upstream,
     )
 
     list_calls = head_calls = get_calls = get_range_calls = 0
@@ -591,6 +655,30 @@ def analyze_events(
         bytes_read=bytes_read,
         bytes_written=bytes_written,
     )
+    unseen = [*coverage.native, *coverage.programs, *coverage.uncounted]
+    limits = [name for name, limit in policy.budgets.to_dict().items() if limit is not None]
+    if damaged and limits:
+        budget_violations.append(
+            BudgetViolation(
+                metric="coverage",
+                actual=1.0,
+                limit=0.0,
+                message=f"{', '.join(limits)} cannot be checked: trace data was damaged or lost",
+            )
+        )
+    elif unseen and limits:
+        # A budget that passes because calls were missed is worse than no budget
+        budget_violations.append(
+            BudgetViolation(
+                metric="coverage",
+                actual=float(len(unseen)),
+                limit=0.0,
+                message=(
+                    f"{', '.join(limits)} cannot be checked: calls made by {', '.join(unseen)} "
+                    "were not counted"
+                ),
+            )
+        )
 
     receipt = build_zero_write_receipt(
         command=command,
@@ -598,7 +686,7 @@ def analyze_events(
         events=events,
         generated_at=ts,
         instrumented=instrumented,
-        unmonitored_native_modules=native_mods,
+        coverage=coverage,
     )
 
     return TraceReport(
@@ -634,8 +722,15 @@ def analyze_events(
         budget_violations=budget_violations,
         receipt=receipt,
         events=events,
-        instrumented=bool(instrumented),
-        unmonitored_native_modules=list(native_mods),
+        instrumented=bool(instrumented) and not bool(damaged),
+        damaged=bool(damaged),
+        unmonitored_native_modules=list(coverage.native),
+        unmonitored_programs=list(coverage.programs),
+        acknowledged_untraced=list(coverage.acknowledged),
+        uncounted_clients=list(coverage.uncounted),
+        program_callers={k: program_callers[k] for k in coverage.programs},
+        proxy_upstream=proxy_upstream,
+        allow_untraced=list(policy.allow_untraced),
         allow_native_untraced=policy.allow_native_untraced,
         bucket_regions=dict(policy.bucket_regions),
         budgets=policy.budgets.to_dict(),
@@ -773,6 +868,23 @@ def diff_report_dicts(
         if c_budget_viols:
             regressions.append(f"{len(c_budget_viols)} CI budget violation(s) failed in current run")
 
+    missed = sorted(
+        {
+            str(name)
+            for key in ("unmonitored_native_modules", "unmonitored_programs", "uncounted_clients")
+            for name in (current.get(key) or [])
+        }
+    )
+    c_rec: Any = current.get("receipt") if isinstance(current.get("receipt"), dict) else {}
+    reasons = []
+    if missed:
+        reasons.append(f"The current trace misses calls made by {', '.join(missed)}, so real numbers are higher")
+    if current.get("instrumented") is not True or c_rec.get("instrumented") is False or current.get("damaged"):
+        reasons.append("The current trace is uninstrumented or damaged")
+    incomplete = "; ".join(reasons)
+    if incomplete and (max_pct_increase is not None or max_cost_delta_usd is not None):
+        regressions.append(f"{incomplete}; the limits cannot be checked")
+
     b_prefixes = {
         str(p["prefix"]): p
         for p in (baseline.get("prefixes") or [])
@@ -788,6 +900,7 @@ def diff_report_dicts(
     return {
         "regressed": bool(regressions),
         "regressions": regressions,
+        "incomplete": incomplete,
         "metrics": rows,
         "cost_delta_run_usd": cost_delta,
         "cost_delta_monthly_usd": mo_delta,

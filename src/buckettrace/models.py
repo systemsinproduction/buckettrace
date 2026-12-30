@@ -4,32 +4,53 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# Engines with their own HTTPS client in C++ or Rust. Having one loaded is enough to doubt a run.
+# pyarrow, gRPC, and awscrt are not listed: hooks.py can tell when those really open a storage client.
 NATIVE_STORAGE_MODULES: tuple[str, ...] = (
     "polars",
     "duckdb",
-    "pyarrow.fs",
     "deltalake",
-    "awscrt",
     "pycurl",
-    "grpc",
+    "obstore",
+    "opendal",
+    "s3torchconnectorclient",
+    "datafusion",
+    "daft",
+    "lance",
+    "kvikio",
+    "tensorstore",
+    "tensorflow",
+    "chdb",
+    "icechunk",
+    "tiledb",
+    # GDAL reads and writes s3:// and gs:// itself (/vsis3/, /vsigs/)
+    "osgeo",
+    "rasterio",
+    "fiona",
+    "pyogrio",
 )
+
+
+# The parts of pyarrow below ``pyarrow.fs``, where the hooks are
+PYARROW_INTERNALS = ("pyarrow._azurefs", "pyarrow._fs", "pyarrow._gcsfs", "pyarrow._hdfs", "pyarrow._s3fs")
 
 
 def detect_native_storage_modules() -> list[str]:
     """Return sorted list of loaded C++/Rust storage engines that bypass Python HTTP hooks."""
-    loaded = tuple(sys.modules.keys())
-    found: list[str] = []
-    for mod in NATIVE_STORAGE_MODULES:
-        prefix = mod + "."
-        if mod in sys.modules or any(k.startswith(prefix) for k in loaded):
-            found.append(mod)
-    return sorted(found)
+    unhooked = PYARROW_INTERNALS if "pyarrow.fs" not in sys.modules else ()
+    return sorted(mod for mod in (*NATIVE_STORAGE_MODULES, *unhooked) if mod in sys.modules)
+
+
+def is_native_client(label: str) -> bool:
+    """Tell the label of a native engine or of an unsupported library from the name of a program."""
+    name, _, note = label.strip().lower().partition(" (")
+    known = {*(mod.lower() for mod in NATIVE_STORAGE_MODULES), "awscrt", "awscrt.s3", "grpc", "grpc.aio"}
+    return name in known or name.partition(".")[0] == "pyarrow" or note.startswith("version not supported:")
 
 
 class BucketTraceError(Exception):
@@ -60,6 +81,18 @@ class BucketWriteBlockedError(BucketTraceError):
         )
         super().__init__(msg)
 
+    def __reduce__(self) -> Any:
+        # Worker pools send exceptions to the parent as pickles; one that cannot be read back hangs them
+        return (_rebuild_blocked, (self.uri, self.operation, self.rule, self.caller, self.bytes_attempted))
+
+
+def _rebuild_blocked(
+    uri: str, operation: str, rule: str, caller: str, bytes_attempted: int
+) -> BucketWriteBlockedError:
+    return BucketWriteBlockedError(
+        uri=uri, operation=operation, rule=rule, caller=caller, bytes_attempted=bytes_attempted
+    )
+
 
 class BucketBudgetExceededError(BucketTraceError):
     """Raised when trace totals exceed configured CI/test budgets."""
@@ -69,6 +102,9 @@ class BucketBudgetExceededError(BucketTraceError):
         summary = "; ".join(v.message for v in violations)
         super().__init__(f"buckettrace budget exceeded: {summary}")
 
+    def __reduce__(self) -> Any:
+        return (type(self), (self.violations,))
+
 
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
@@ -77,13 +113,15 @@ def utc_now_iso() -> str:
 
 def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> None:
     """Atomically write UTF-8 text to disk using fsync + os.replace."""
+    import tempfile
+
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".bt-", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
         if mode is not None:
             os.chmod(tmp_path, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
@@ -309,6 +347,13 @@ class ZeroWriteReceipt:
     sha256: str
     instrumented: bool = True
     unmonitored_native_modules: list[str] = field(default_factory=list)
+    # Programs that ran outside the hooks (curl, aws, make, ...) and Python started without them
+    unmonitored_programs: list[str] = field(default_factory=list)
+    # Names from --allow-untraced / --allow-native-untraced that really occurred
+    acknowledged_untraced: list[str] = field(default_factory=list)
+    # Clients whose writes were checked but whose requests could not be counted
+    uncounted_clients: list[str] = field(default_factory=list)
+    proxy_upstream: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -351,12 +396,43 @@ class TraceReport:
     receipt: ZeroWriteReceipt
     events: list[StorageEvent]
     instrumented: bool = True
+    damaged: bool = False
     unmonitored_native_modules: list[str] = field(default_factory=list)
+    unmonitored_programs: list[str] = field(default_factory=list)
+    acknowledged_untraced: list[str] = field(default_factory=list)
+    uncounted_clients: list[str] = field(default_factory=list)
+    program_callers: dict[str, str] = field(default_factory=dict)  # program -> line that started it
+    proxy_upstream: str = ""
     allow_native_untraced: bool = False
+    allow_untraced: list[str] = field(default_factory=list)
     bucket_regions: dict[str, str] = field(default_factory=dict)
     budgets: dict[str, Any] = field(default_factory=dict)
     pricing_overrides: dict[str, dict[str, float]] = field(default_factory=dict)
     custom_hosts: list[str] = field(default_factory=list)
+
+    @property
+    def unseen(self) -> list[str]:
+        """Everything that could have written to storage without being checked."""
+        return [*self.unmonitored_native_modules, *self.unmonitored_programs]
+
+    @property
+    def incomplete(self) -> bool:
+        """True when the trace is known to miss calls, so a zero in it proves nothing."""
+        return bool(self.damaged or self.unseen or self.uncounted_clients)
+
+    @property
+    def write_guard_unproven(self) -> bool:
+        """Write rules were enforced, but something ran outside them."""
+        return self.mode == "enforce" and self._has_write_rules and bool(self.unseen)
+
+    @property
+    def audit_unproven(self) -> bool:
+        """The same for a run that only looks for writes the rules would block."""
+        return self.mode == "audit" and self._has_write_rules and bool(self.unseen)
+
+    @property
+    def _has_write_rules(self) -> bool:
+        return self.read_only or bool(self.deny_write) or bool(self.allow_write)
 
     @property
     def status(self) -> str:
@@ -366,6 +442,8 @@ class TraceReport:
             return "AUDIT_VIOLATION"
         if self.budget_violations:
             return "BUDGET_EXCEEDED"
+        if self.incomplete:
+            return "INCOMPLETE"
         if any(a.severity in {"CRITICAL", "HIGH"} for a in self.anti_patterns):
             return "WARNING"
         return "CLEAN"
@@ -385,13 +463,20 @@ class TraceReport:
             "allow_write": self.allow_write,
             "compute_region": self.compute_region,
             "instrumented": self.instrumented,
+            "damaged": self.damaged,
             "unmonitored_native_modules": list(self.unmonitored_native_modules),
+            "unmonitored_programs": list(self.unmonitored_programs),
+            "program_callers": dict(self.program_callers),
+            "acknowledged_untraced": list(self.acknowledged_untraced),
+            "uncounted_clients": list(self.uncounted_clients),
+            "proxy_upstream": self.proxy_upstream,
             "policy": {
                 "budgets": self.budgets,
                 "pricing_overrides": self.pricing_overrides,
                 "custom_hosts": self.custom_hosts,
                 "bucket_regions": dict(self.bucket_regions),
                 "allow_native_untraced": self.allow_native_untraced,
+                "allow_untraced": list(self.allow_untraced),
             },
             "summary": {
                 "total_calls": self.total_calls,

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "buckettrace"
-version = "0.1.0"
-description = "strace for S3, GCS, and Cloudflare R2 — block accidental production writes, expose hidden request-amplification bills, and gate storage regressions in CI with zero runtime dependencies."
+version = "0.2.0"
+description = "strace for S3, GCS, and Cloudflare R2 — stop scripts, notebooks, and tests from writing to production buckets, and see which line of code makes every storage call."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -44,8 +44,25 @@ dependencies = []
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pytest-xdist>=3.5",
     "bandit>=1.7",
     "build>=1.2",
+]
+# Everything tests/test_real_sdks.py runs against
+sdk-tests = [
+    "aiobotocore[boto3]", # Plain boto3 conflicts with the botocore version that s3fs needs
+    "moto[server]>=5",
+    "s3fs>=2025",
+    "gcsfs>=2025",
+    "google-cloud-storage",
+    "pandas>=2.2",
+    "pyarrow",
+    "requests",
+    "httpx",
+    "httpx2",
+    "aiohttp",
+    "tornado",
+    "uvloop; sys_platform != 'win32'",
 ]
 
 [project.urls]

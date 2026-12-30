@@ -4,25 +4,37 @@ from __future__ import annotations
 
 import html
 import json
+import shlex
 import sys
+from collections.abc import Callable
 from typing import Any
 
-from buckettrace.models import TraceReport
+from buckettrace.models import StorageEvent, TraceReport
 
 
-def _console_safe(text: str) -> str:
-    """Gracefully downgrade box/bullet punctuation on non-UTF-8 consoles (e.g. cp1252/ASCII)."""
-    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+def _sanitize_text(text: str) -> str:
+    """Replace lone UTF-16 surrogates (e.g. from POSIX surrogateescape argv) so UTF-8 encode never crashes."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _console_safe(text: str, stream: Any = None) -> str:
+    """Gracefully downgrade punctuation and unencodable characters on non-UTF-8 consoles (e.g. cp1252/ASCII)."""
+    clean = _sanitize_text(text)
+    enc = getattr(stream or sys.stdout, "encoding", None) or "utf-8"
     try:
-        text.encode(enc)
-        return text
+        clean.encode(enc)
+        return clean
     except (UnicodeEncodeError, LookupError):
-        return (
-            text.replace("—", "-")
+        downgraded = (
+            clean.replace("—", "-")
             .replace("·", "|")
             .replace("→", "->")
             .replace("×", "x")
         )
+        try:
+            return downgraded.encode(enc, errors="backslashreplace").decode(enc)
+        except LookupError:
+            return downgraded.encode("ascii", errors="backslashreplace").decode("ascii")
 
 
 def _has_write_guard(receipt: Any) -> bool:
@@ -30,7 +42,7 @@ def _has_write_guard(receipt: Any) -> bool:
 
 
 def _receipt_status_info(receipt: Any) -> tuple[str, str, str]:
-    """Return ``(short_badge, detail_text, css_cls)`` across all 5 honest receipt states."""
+    """Return ``(short_badge, detail_text, css_cls)`` across all honest receipt states."""
     if receipt.protected_write_calls_succeeded > 0:
         return (
             "PROTECTED WRITE OCCURRED",
@@ -41,13 +53,14 @@ def _receipt_status_info(receipt: Any) -> tuple[str, str, str]:
         return ("NO WRITE GUARD CONFIGURED", "NO WRITE GUARD CONFIGURED", "neutral")
     if receipt.mode == "audit":
         return ("AUDIT MODE (NOT ENFORCED)", "AUDIT MODE (writes not blocked)", "warn")
-    if not getattr(receipt, "instrumented", True):
+    programs = list(receipt.unmonitored_programs)
+    if programs:
         return (
-            "UNVERIFIED (UNINSTRUMENTED)",
-            "UNVERIFIED (no instrumented Python process or unflushed child)",
+            "UNVERIFIED (RAN OUTSIDE THE GUARD)",
+            f"UNVERIFIED (ran outside the guard: {', '.join(programs)})",
             "warn",
         )
-    native_mods = list(getattr(receipt, "unmonitored_native_modules", ()) or ())
+    native_mods = list(receipt.unmonitored_native_modules)
     if native_mods:
         mods_str = ", ".join(native_mods)
         return (
@@ -55,9 +68,68 @@ def _receipt_status_info(receipt: Any) -> tuple[str, str, str]:
             f"PARTIAL COVERAGE (native engine(s) detected: {mods_str}; C++/Rust HTTPS bypasses Python hooks)",
             "warn",
         )
+    if not receipt.instrumented:
+        return (
+            "UNVERIFIED (UNINSTRUMENTED)",
+            "UNVERIFIED (no instrumented Python process, or a damaged trace)",
+            "warn",
+        )
     if receipt.verified_zero_protected_writes:
-        return ("ZERO-WRITE VERIFIED", "VERIFIED (0 protected writes succeeded)", "good")
+        scope = f"; native clients checked through {receipt.proxy_upstream}" if receipt.proxy_upstream else ""
+        return ("ZERO-WRITE VERIFIED", f"VERIFIED (0 protected writes succeeded{scope})", "good")
     return ("NOT VERIFIED", "NOT VERIFIED", "blocked")
+
+
+def allow_hint(names: list[str]) -> str:
+    """Command-line flags that accept exactly these names."""
+    # A name such as `-f2` would be taken for an option of its own without the equals sign
+    return " ".join(
+        f"--allow-untraced{'=' if n.startswith('-') else ' '}{shlex.quote(n)}" for n in names
+    )
+
+
+def coverage_notes(report: TraceReport, *, name: Callable[[str], str] = str) -> list[str]:
+    """Plain sentences about everything this trace could not see.
+
+    ``name`` formats values that come from the traced program, so each renderer can escape them.
+    """
+    notes: list[str] = []
+    if report.unmonitored_programs:
+        named: list[str] = []
+        for program in report.unmonitored_programs:
+            where = report.program_callers.get(program, "")
+            if where and where != "the command itself":
+                where = f"started at {name(where)}"
+            named.append(f"{name(program)} ({where})" if where else name(program))
+        notes.append(
+            f"Ran outside the guard: {', '.join(named)}. Its storage calls are not checked or counted."
+        )
+        if any(p.startswith(("a worker", "a child")) for p in report.unmonitored_programs):
+            notes.append(
+                "Start worker pools inside the guard, and wait for child processes or close the pool "
+                "before it ends."
+            )
+    if report.unmonitored_native_modules:
+        mods_str = ", ".join(name(m) for m in report.unmonitored_native_modules)
+        notes.append(
+            f"Native storage engine(s) detected ({mods_str}) without --proxy-upstream "
+            "— C++/Rust HTTPS calls bypass Python HTTP hooks."
+        )
+        if any("imported before the guard" in m for m in report.unmonitored_native_modules):
+            notes.append(
+                "To have pyarrow checked, call buckettrace.install_hooks() before the first import of pyarrow."
+            )
+    if report.uncounted_clients:
+        clients = ", ".join(name(c) for c in report.uncounted_clients)
+        notes.append(
+            f"Requests not counted: {clients}. "
+            "Its writes are checked, but call counts and costs are too low."
+        )
+        if any(c.startswith("pyarrow") for c in report.uncounted_clients):
+            notes.append(
+                "To count pandas parquet calls, pass storage_options={} so that pandas uses s3fs or gcsfs."
+            )
+    return notes
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -67,6 +139,12 @@ def format_bytes(num_bytes: int) -> str:
             return f"{int(n)} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024.0
     return f"{n:.1f} TiB"
+
+
+def _event_size(event: StorageEvent) -> str:
+    size = event.bytes_prevented if event.blocked else event.bytes_written
+    # pyarrow opens a file before it knows how much it will write
+    return "size unknown" if event.hook_source == "pyarrow" and size == 0 else format_bytes(size)
 
 
 def format_usd(amount: float) -> str:
@@ -113,7 +191,7 @@ def _md_text(text: str) -> str:
     )
 
 
-def render_terminal_summary(report: TraceReport) -> str:
+def render_terminal_summary(report: TraceReport, *, stream: Any = None) -> str:
     """Render a crisp, scannable plain-text terminal summary."""
     lines: list[str] = []
     cmd_str = " ".join(report.command) if report.command else "(python)"
@@ -134,7 +212,7 @@ def render_terminal_summary(report: TraceReport) -> str:
         lines.append(f"!! {heading} ({len(blocked_events)})")
         for ev in blocked_events[:10]:
             tag = "BLOCKED" if ev.blocked else "WOULD-BLOCK"
-            sz = format_bytes(ev.bytes_prevented if ev.blocked else ev.bytes_written)
+            sz = _event_size(ev)
             lines.append(
                 f"   [{tag}] {ev.operation} -> {ev.uri} ({sz}) | rule: {ev.block_rule}"
             )
@@ -148,7 +226,11 @@ def render_terminal_summary(report: TraceReport) -> str:
     )
     lines.append("-" * 88)
     if not report.prefixes:
-        lines.append("  (no object-storage calls observed)")
+        lines.append(
+            "  (no calls observed; see the warnings below)"
+            if report.incomplete
+            else "  (no object-storage calls observed)"
+        )
     else:
         for p in report.prefixes[:15]:
             pref = p.prefix if len(p.prefix) <= 38 else ("..." + p.prefix[-35:])
@@ -210,19 +292,19 @@ def render_terminal_summary(report: TraceReport) -> str:
         for v in report.budget_violations:
             lines.append(f"  FAIL: {v.message}")
 
-    if report.unmonitored_native_modules:
-        mods_str = ", ".join(report.unmonitored_native_modules)
+    notes = coverage_notes(report)
+    if notes:
         lines.append("")
-        lines.append(
-            f"WARNING : Native storage engine(s) detected ({mods_str}) without --proxy-upstream "
-            "— C++/Rust HTTPS calls bypass Python HTTP hooks."
-        )
+        lines.extend(f"WARNING : {note}" for note in notes)
+    if report.acknowledged_untraced:
+        lines.append("")
+        lines.append(f"Accepted without a check: {', '.join(report.acknowledged_untraced)}")
 
     r = report.receipt
     _, receipt_status, _ = _receipt_status_info(r)
     lines.append("")
     lines.append(f"Zero-Write Receipt: {receipt_status} · sha256:{r.sha256[:16]}...")
-    return _console_safe("\n".join(lines))
+    return _console_safe("\n".join(lines), stream=stream)
 
 
 def render_markdown_report(report: TraceReport) -> str:
@@ -250,12 +332,8 @@ def render_markdown_report(report: TraceReport) -> str:
         "",
     ]
 
-    if report.unmonitored_native_modules:
-        mods_md = ", ".join(_md_code(m) for m in report.unmonitored_native_modules)
-        lines.append(
-            f"> **Warning — Partial Coverage:** Native storage engine(s) detected ({mods_md}) "
-            "without `--proxy-upstream` — C++/Rust HTTPS calls bypass Python HTTP hooks."
-        )
+    for note in coverage_notes(report, name=_md_code):
+        lines.append(f"> **Warning — Partial Coverage:** {note}")
         lines.append("")
 
     blocked_events = [e for e in report.events if e.blocked or e.would_block]
@@ -266,7 +344,7 @@ def render_markdown_report(report: TraceReport) -> str:
         lines.append("| --- | --- | --- | ---: | --- | --- |")
         for ev in blocked_events[:20]:
             tag = "BLOCKED" if ev.blocked else "AUDIT"
-            sz = format_bytes(ev.bytes_prevented if ev.blocked else ev.bytes_written)
+            sz = _event_size(ev)
             lines.append(
                 f"| `{tag}` | `{ev.operation}` | {_md_code(ev.uri)} | {sz} | "
                 f"{_md_code(ev.block_rule)} | {_md_code(ev.caller)} |"
@@ -347,6 +425,8 @@ def render_diff_terminal(diff: dict[str, Any]) -> str:
     )
     if diff["new_prefixes"]:
         lines.append(f"New Prefixes: {', '.join(diff['new_prefixes'][:8])}")
+    if diff["incomplete"]:
+        lines.append(f"WARNING    : {diff['incomplete']}")
     if diff["regressions"]:
         lines.append("")
         lines.append("Regressions:")
@@ -379,6 +459,9 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
         f"**Projected Monthly Cost:** `{format_usd(diff['baseline_monthly_usd'])}` → "
         f"`{format_usd(diff['current_monthly_usd'])}` (`{mo_delta_str} USD/mo`)"
     )
+    if diff["incomplete"]:
+        lines.append("")
+        lines.append(f"> **Warning:** {_md_text(diff['incomplete'])}")
     if diff["regressions"]:
         lines.append("")
         lines.append("### Regressions")
@@ -391,11 +474,12 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
 def render_jupyter_html(report: TraceReport) -> str:
     """Compact self-contained Flexoki warm-paper HTML card for Jupyter / VS Code / Colab output."""
     is_fail = report.status in {"BLOCKED", "BUDGET_EXCEEDED", "AUDIT_VIOLATION"}
-    accent = "#af3029" if is_fail else ("#7c5900" if report.status == "WARNING" else "#4f6a08")
+    is_warn = report.status in {"WARNING", "INCOMPLETE"}
+    accent = "#af3029" if is_fail else ("#7c5900" if is_warn else "#4f6a08")
     accent_bg = (
         "rgba(175,48,41,0.09)"
         if is_fail
-        else ("rgba(173,131,1,0.14)" if report.status == "WARNING" else "rgba(102,128,11,0.11)")
+        else ("rgba(173,131,1,0.14)" if is_warn else "rgba(102,128,11,0.11)")
     )
     c = report.cost
     r = report.receipt
@@ -410,7 +494,7 @@ def render_jupyter_html(report: TraceReport) -> str:
             f"{'BLOCKED' if e.blocked else 'AUDIT'} {html.escape(e.operation)}</strong> "
             f"<code style='background:#f2f0e5;padding:1px 4px;border-radius:3px;color:#100f0f;'>"
             f"{html.escape(e.uri)}</code> "
-            f"({format_bytes(e.bytes_prevented if e.blocked else e.bytes_written)}) · "
+            f"({_event_size(e)}) · "
             f"<span style='color:#403e3c;'>rule: {html.escape(e.block_rule)} · {html.escape(e.caller)}</span>"
             f"</div>"
             for e in blocked_evs[:5]
@@ -450,16 +534,18 @@ def render_jupyter_html(report: TraceReport) -> str:
             f"Top Anti-Patterns ({len(report.anti_patterns)})</div>{ap_items}</div>"
         )
 
-    native_html = ""
-    if report.unmonitored_native_modules:
-        mods_esc = html.escape(", ".join(report.unmonitored_native_modules))
-        native_html = (
-            "<div style='margin-top:10px;padding:7px 10px;background:rgba(173,131,1,0.12);"
-            "border-left:3px solid #7c5900;border-radius:0 4px 4px 0;font-size:12px;color:#403e3c;'>"
-            "<strong style='color:#7c5900;'>Partial Coverage:</strong> "
-            f"Native storage engine(s) detected (<code>{mods_esc}</code>) without "
-            "<code>--proxy-upstream</code> — C++/Rust HTTPS calls bypass Python HTTP hooks."
-            "</div>"
+    native_html = "".join(
+        "<div style='margin-top:10px;padding:7px 10px;background:rgba(173,131,1,0.12);"
+        "border-left:3px solid #7c5900;border-radius:0 4px 4px 0;font-size:12px;color:#403e3c;'>"
+        f"<strong style='color:#7c5900;'>Partial Coverage:</strong> {note}</div>"
+        for note in coverage_notes(report, name=lambda n: f"<code>{html.escape(n)}</code>")
+    )
+    if report.acknowledged_untraced:
+        ack_items = ", ".join(f"<code>{html.escape(n)}</code>" for n in report.acknowledged_untraced)
+        native_html += (
+            "<div style='margin-top:8px;padding:6px 10px;background:#f2f0e5;"
+            "border-left:3px solid #62615c;border-radius:0 4px 4px 0;font-size:12px;color:#403e3c;'>"
+            f"Accepted without a check: {ack_items}.</div>"
         )
 
     short_badge, _, badge_cls = _receipt_status_info(r)
@@ -1059,7 +1145,7 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
     }}
 
     // Topbar & Hero
-    document.getElementById("meta-ver").textContent = "v" + (data.tool_version || "0.1.0");
+    document.getElementById("meta-ver").textContent = "v" + (data.tool_version || "?");
     document.getElementById("meta-mode").textContent = "mode=" + (data.mode || "enforce");
     document.getElementById("meta-dur").textContent = (Number(data.duration_seconds || 0)).toFixed(2) + "s";
 
@@ -1082,10 +1168,14 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
     const nativeMods = Array.isArray(r.unmonitored_native_modules)
       ? r.unmonitored_native_modules
       : (Array.isArray(data.unmonitored_native_modules) ? data.unmonitored_native_modules : []);
+    const programs = Array.isArray(r.unmonitored_programs) ? r.unmonitored_programs : [];
+    const uncounted = Array.isArray(r.uncounted_clients) ? r.uncounted_clients : [];
+    const accepted = Array.isArray(r.acknowledged_untraced) ? r.acknowledged_untraced : [];
+    const sawEverything = isInstrumented && nativeMods.length === 0 && programs.length === 0 && uncounted.length === 0;
 
     const heroBadges = document.getElementById("hero-badges");
     const isFail = ["BLOCKED", "BUDGET_EXCEEDED", "AUDIT_VIOLATION"].includes(data.status);
-    const gateCls = isFail ? "fail" : (data.status === "WARNING" ? "warn" : "pass");
+    const gateCls = isFail ? "fail" : (["WARNING", "INCOMPLETE"].includes(data.status) ? "warn" : "pass");
     heroBadges.appendChild(el("div", "gate-badge " + gateCls,
       isFail ? ("GATE FAIL · " + data.status) : ("GATE " + data.status)));
     let receiptCls = "blocked";
@@ -1099,12 +1189,15 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
     }} else if (r.mode === "audit") {{
       receiptCls = "warn";
       receiptText = "AUDIT MODE (NOT ENFORCED)";
-    }} else if (!isInstrumented) {{
+    }} else if (programs.length > 0) {{
       receiptCls = "warn";
-      receiptText = "UNVERIFIED (UNINSTRUMENTED)";
+      receiptText = "UNVERIFIED (RAN OUTSIDE THE GUARD)";
     }} else if (nativeMods.length > 0) {{
       receiptCls = "warn";
       receiptText = "PARTIAL COVERAGE (NATIVE ENGINE DETECTED)";
+    }} else if (!isInstrumented) {{
+      receiptCls = "warn";
+      receiptText = "UNVERIFIED (UNINSTRUMENTED)";
     }} else if (r.verified_zero_protected_writes) {{
       receiptCls = "good";
       receiptText = "ZERO-WRITE VERIFIED";
@@ -1140,7 +1233,7 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
     const sumCard = document.getElementById("summary-card");
     if (isFail) {{
       sumCard.classList.add("fail");
-    }} else if (isInstrumented && nativeMods.length === 0) {{
+    }} else if (sawEverything) {{
       sumCard.classList.add("pass");
     }}
     document.getElementById("summary-receipt-tag").textContent = "sha256:" + String(r.sha256 || "").slice(0, 16);
@@ -1153,11 +1246,27 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
       verdictParts.push("No write guard was configured for this trace.");
     }} else if (r.mode === "audit") {{
       verdictParts.push("Audit mode was active; write rules were evaluated without blocking.");
-    }} else if (isInstrumented && nativeMods.length === 0) {{
+    }} else if (sawEverything) {{
       verdictParts.push("Zero writes escaped protected buckets.");
     }}
     if (hasWriteGuard && r.mode === "enforce" && !isInstrumented) {{
       verdictParts.push("Warning: no instrumented Python process flushed trace events (or a child exited without flushing); zero-write enforcement could not be verified.");
+    }}
+    if (programs.length > 0) {{
+      const pCallers = (data.program_callers && typeof data.program_callers === "object") ? data.program_callers : {{}};
+      const pLabels = programs.map(p => {{
+        const w = pCallers[p];
+        if (w && w !== "the command itself") return p + " (started at " + w + ")";
+        if (w) return p + " (" + w + ")";
+        return p;
+      }});
+      verdictParts.push("Ran outside the guard: " + pLabels.join(", ") + ". Its storage calls are not checked or counted.");
+    }}
+    if (uncounted.length > 0) {{
+      verdictParts.push("Requests not counted: " + uncounted.join(", ") + ". Its writes are checked, but call counts and costs are too low.");
+    }}
+    if (accepted.length > 0) {{
+      verdictParts.push("Accepted without a check: " + accepted.join(", ") + ".");
     }}
     if (nativeMods.length > 0) {{
       verdictParts.push("Native storage engine(s) detected (" + nativeMods.join(", ") + ") without --proxy-upstream — C++/Rust HTTPS calls bypass Python HTTP hooks.");
@@ -1180,7 +1289,8 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
         top.appendChild(el("span", "pill " + (ev.blocked ? "blocked" : "audit"), ev.blocked ? "BLOCKED" : "AUDIT VIOLATION"));
         top.appendChild(el("code", "", ev.operation + " -> " + ev.uri));
         box.appendChild(top);
-        const sz = fmtBytes(ev.blocked ? ev.bytes_prevented : ev.bytes_written);
+        const bytes = ev.blocked ? ev.bytes_prevented : ev.bytes_written;
+        const sz = (ev.hook_source === "pyarrow" && !bytes) ? "size unknown" : fmtBytes(bytes);
         const loc = ev.caller_file ? (ev.caller_file + ":" + ev.caller_line + (ev.caller_func ? " (" + ev.caller_func + ")" : "")) : "<unknown>";
         box.appendChild(el("div", "fbox-meta", "Rule: " + ev.block_rule + "  ·  Payload prevented: " + sz + "  ·  Call site: " + loc));
         list.appendChild(box);
@@ -1386,6 +1496,7 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
         }}
         const writeFailed = Boolean(e.is_mutating && (e.error || (e.status_code !== null && e.status_code !== undefined && e.status_code >= 400)));
         const b = e.blocked ? e.bytes_prevented : (writeFailed ? 0 : (e.bytes_written || e.bytes_read || 0));
+        const bStr = (e.hook_source === "pyarrow" && !b) ? "size unknown" : fmtBytes(b);
         const loc = e.caller_file ? (e.caller_file + ":" + e.caller_line + (e.caller_func ? " (" + e.caller_func + ")" : "")) : "<unknown>";
 
         const tr = el("tr");
@@ -1396,7 +1507,7 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
         if (e.error) stPill.title = e.error;
         stTd.appendChild(stPill);
         tr.appendChild(stTd);
-        tr.appendChild(el("td", "num", fmtBytes(b)));
+        tr.appendChild(el("td", "num", bStr));
         tr.appendChild(el("td", "mono", loc));
         tr.appendChild(el("td", "mono", e.hook_source || ""));
         tbody.appendChild(tr);
@@ -1404,7 +1515,7 @@ def render_html_report(report: TraceReport, *, title: str | None = None) -> str:
         const card = el("div", "ecard" + (e.blocked ? " blocked" : ""));
         const top = el("div", "fbox-top");
         top.appendChild(el("span", "pill " + pillCls, e.operation + " · " + st));
-        top.appendChild(el("span", "mono", fmtBytes(b)));
+        top.appendChild(el("span", "mono", bStr));
         card.appendChild(top);
         card.appendChild(el("div", "mono", e.uri));
         card.appendChild(el("div", "fbox-meta", loc + (e.hook_source ? " · " + e.hook_source : "")));
